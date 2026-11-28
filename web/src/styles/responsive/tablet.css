@@ -17,53 +17,9 @@
     overflow: hidden;
   }
 
-  /* ── Compact icon sidebar for tablet when collapsed (64px) ── */
-  .sidebar.collapsed {
-    width: 64px !important;
-    min-width: 64px !important;
-    padding: 0.75rem 0.35rem;
-    overflow-y: auto;
-    overflow-x: hidden;
-    transition: width 0.2s ease;
-  }
-
-  .sidebar.collapsed .sidebar-brand-name,
-  .sidebar.collapsed .nav-label,
-  .sidebar.collapsed .nav-badge,
-  .sidebar.collapsed .side-section-label,
-  .sidebar.collapsed .theme-palette-label,
-  .sidebar.collapsed .profile-details {
+  /* ── Sidebar replaced by top tabs cleanly on Tablet (<= 1024px) ── */
+  .sidebar {
     display: none !important;
-  }
-
-  .sidebar.collapsed .nav-item,
-  .sidebar.collapsed .nav-button {
-    justify-content: center !important;
-    padding: 0.625rem 0 !important;
-    margin: 0.2rem auto;
-    width: 44px;
-    height: 44px;
-    border-radius: 0.5rem;
-  }
-
-  /* When expanded on Tablet: slides out as full 260px drawer with YOUR TEAM, Book Progress & Theme Dots */
-  .sidebar:not(.collapsed) {
-    position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: 260px !important;
-    min-width: 260px !important;
-    z-index: 100;
-    box-shadow: 6px 0 25px rgba(0, 0, 0, 0.25);
-    background-color: var(--theme-sidebar-bg, #0f172a);
-    padding: 1rem;
-    overflow-y: auto;
-    transition: transform 0.2s ease, width 0.2s ease;
-  }
-
-  .sidebar .btn-sidebar-collapse {
-    display: inline-flex !important;
   }
 
   .main-viewport {

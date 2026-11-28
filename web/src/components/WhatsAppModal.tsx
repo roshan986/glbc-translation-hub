@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import type { VerseItem, TeamMember } from '../types';
 import { X, ArrowUpRight, MessageCircle, ChevronDown, ChevronUp, Sparkles, CheckCircle2 } from 'lucide-react';
-import { generateWhatsAppLink } from '../services/api';
+import { generateWhatsAppLink } from '../utils/whatsapp';
 
 interface WhatsAppModalProps {
   verse: VerseItem;

@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import type { TeamMember, VerseItem, ParsedImportVerse } from '../types';
+import type { TeamMember, VerseItem, ParsedImportVerse, MemberScope } from '../types';
 import {
   Users,
   BookOpen,
@@ -14,40 +14,38 @@ import {
   Search,
   Phone,
   Calendar,
-  Sliders,
   Palette,
-  Lock
+  Lock,
+  Database
 } from 'lucide-react';
 import { extractDocxBlocks, groupBlocksIntoVerses, parsePastedText } from '../services/docxParser';
 import { downloadDrafterTemplate } from '../services/templateGenerator';
-import { getBookChaptersCount } from '../services/kjvService';
-import { getSmartInitials, getRoleAvatarColor, getRoleAvatarHex } from '../utils/userUtils';
+import { getBookChaptersCount, getBookTotalVerses, CANONICAL_BOOKS } from '../services/kjvService';
+import { countBlockingPendingVersesForMember, getBackendMode } from '../services/firestoreService';
+import { MigrationBackupPanel } from './MigrationBackupPanel';
+import { MemberScopeFields } from './MemberScopeFields';
+import { ConnectionStatusCard } from './ConnectionStatusCard';
+import { getSmartInitials, getRoleAvatarHex } from '../utils/userUtils';
+import { calculatePacingStats } from '../utils/pacingEngine';
+import {
+  ALL_ROLES,
+  ROLE_COLORS,
+  OFFICIAL_COLOR_RULES,
+  groupTeamMembers,
+  filterGroupedTeam,
+  readSavedTargetDate,
+  writeSavedTargetDate,
+  parseVersesWithChapterLookup,
+  createEditingMemberDraft,
+  buildMemberScopeFromDraft,
+  type EditingMemberDraft,
+  type SupportedRole
+} from '../utils/settingsHelpers';
 import { showToast } from '../utils/toast';
 import { useAuth } from '../contexts/AuthContext';
 
-export type SettingsSubTab = 'team' | 'books' | 'drafter' | 'connection';
-
-export const ALL_ROLES = [
-  'Drafter',
-  'Technical Reviewer',
-  'Style & Language Reviewer',
-  'Orthographic Reviewer',
-  'Theological Reviewer',
-  'Committee',
-  'Final Editor'
-] as const;
-
-export type SupportedRole = typeof ALL_ROLES[number];
-
-const ROLE_COLORS: Record<string, { bg: string; text: string; border: string }> = {
-  'Drafter': { bg: '#eff6ff', text: '#1d4ed8', border: '#bfdbfe' },
-  'Technical Reviewer': { bg: '#f5f3ff', text: '#6d28d9', border: '#ddd6fe' },
-  'Style & Language Reviewer': { bg: '#ecfeff', text: '#0e7490', border: '#a5f3fc' },
-  'Orthographic Reviewer': { bg: '#fdf4ff', text: '#a21caf', border: '#f5d0fe' },
-  'Theological Reviewer': { bg: '#fff1f2', text: '#be123c', border: '#fecdd3' },
-  'Committee': { bg: '#fff7ed', text: '#c2410c', border: '#ffedd5' },
-  'Final Editor': { bg: '#f0fdf4', text: '#15803d', border: '#bbf7d0' }
-};
+export type SettingsSubTab = 'team' | 'books' | 'drafter' | 'connection' | 'migration';
+export { ALL_ROLES, type SupportedRole };
 
 interface SettingsViewProps {
   currentBook: string;
@@ -55,6 +53,7 @@ interface SettingsViewProps {
   team: TeamMember[];
   verses: VerseItem[];
   currentChapter: number;
+  completedVerses?: number;
   initialSubTab?: SettingsSubTab;
   onSaveMember: (member: {
     name: string;
@@ -63,6 +62,7 @@ interface SettingsViewProps {
     email: string;
     active: boolean;
     roles: string[];
+    scope?: MemberScope;
     originalEmail?: string;
     originalName?: string;
   }) => Promise<{ success: boolean; message?: string; error?: string }>;
@@ -81,6 +81,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   team,
   verses,
   currentChapter,
+  completedVerses,
   initialSubTab = 'team',
   onSaveMember,
   onSyncProtections,
@@ -111,66 +112,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     type: 'idle',
     message: ''
   });
-  const [editingMember, setEditingMember] = useState<{
-    name: string;
-    phone: string;
-    email: string;
-    active: boolean;
-    roles: string[];
-    originalEmail?: string;
-    originalName?: string;
-  } | null>(null);
+  const [editingMember, setEditingMember] = useState<EditingMemberDraft | null>(null);
+  const [blockingWarningCount, setBlockingWarningCount] = useState<number | null>(null);
   const [isSavingMember, setIsSavingMember] = useState(false);
   const [saveMemberError, setSaveMemberError] = useState<string | null>(null);
 
   // Grouped members for directory
-  const groupedTeam = useMemo(() => {
-    const map = new Map<string, {
-      name: string;
-      email: string;
-      phone: string;
-      active: boolean;
-      roles: Set<string>;
-    }>();
+  const groupedTeam = useMemo(() => groupTeamMembers(team), [team]);
 
-    team.forEach((m) => {
-      const key = (m.email && m.email.trim()) ? m.email.toLowerCase().trim() : m.name.toLowerCase().trim();
-      if (!map.has(key)) {
-        map.set(key, {
-          name: m.name,
-          email: m.email || '',
-          phone: m.phone || '',
-          active: m.active !== false,
-          roles: new Set(m.roles && m.roles.length > 0 ? m.roles : (m.role ? [m.role] : []))
-        });
-      } else {
-        const existing = map.get(key)!;
-        if (m.role) existing.roles.add(m.role);
-        if (m.roles) m.roles.forEach((r) => existing.roles.add(r));
-        if (m.phone && !existing.phone) existing.phone = m.phone;
-        if (m.active !== undefined) existing.active = m.active !== false;
-      }
-    });
-
-    return Array.from(map.values()).map((item) => ({
-      ...item,
-      roles: Array.from(item.roles)
-    }));
-  }, [team]);
-
-  const filteredTeam = useMemo(() => {
-    return groupedTeam.filter((m) => {
-      const matchesSearch =
-        m.name.toLowerCase().includes(teamSearch.toLowerCase()) ||
-        m.email.toLowerCase().includes(teamSearch.toLowerCase()) ||
-        m.phone.includes(teamSearch) ||
-        m.roles.some((r) => r.toLowerCase().includes(teamSearch.toLowerCase()));
-
-      if (!matchesSearch) return false;
-      if (selectedRoleFilter === 'All') return true;
-      return m.roles.some((r) => r.toLowerCase().includes(selectedRoleFilter.toLowerCase()));
-    });
-  }, [groupedTeam, teamSearch, selectedRoleFilter]);
+  const filteredTeam = useMemo(
+    () => filterGroupedTeam(groupedTeam, teamSearch, selectedRoleFilter),
+    [groupedTeam, teamSearch, selectedRoleFilter]
+  );
 
   const handleSyncProtections = async () => {
     if (!isSettingsEditable) {
@@ -182,10 +135,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const res = await onSyncProtections();
       if (res.success) {
-        setSyncStatus({
-          type: 'success',
-          message: res.message || 'Column protections successfully synced to all sheets based on Config emails!'
-        });
+      setSyncStatus({
+        type: 'success',
+        message: res.message || 'Access permissions synchronized successfully!'
+      });
       } else {
         setSyncStatus({
           type: 'error',
@@ -221,6 +174,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setIsSavingMember(true);
     setSaveMemberError(null);
     try {
+      // Check pending-verse impact if deactivating an existing active reviewer in Firestore mode
+      if (
+        editingMember.wasActive &&
+        !editingMember.active &&
+        editingMember.email.trim() &&
+        getBackendMode() === 'firestore' &&
+        blockingWarningCount === null
+      ) {
+        const impact = await countBlockingPendingVersesForMember(
+          editingMember.email.trim(),
+          editingMember.roles,
+          team
+        );
+        if (impact.blockingCount > 0) {
+          setBlockingWarningCount(impact.blockingCount);
+          setIsSavingMember(false);
+          return;
+        }
+      }
+
+      const scope = buildMemberScopeFromDraft(editingMember);
+
       const res = await onSaveMember({
         name: editingMember.name.trim(),
         role: editingMember.roles[0],
@@ -228,13 +203,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         phone: editingMember.phone.trim(),
         email: editingMember.email.trim(),
         active: editingMember.active,
+        scope,
         originalEmail: editingMember.originalEmail,
         originalName: editingMember.originalName
       });
 
       if (res.success) {
         setEditingMember(null);
-        if (onRefreshData) await onRefreshData();
+        setBlockingWarningCount(null);
+        // Firestore team updates live via AuthContext onSnapshot; only reload manually in legacy Sheets mode
+        if (getBackendMode() !== 'firestore' && onRefreshData) {
+          await onRefreshData();
+        }
       } else {
         setSaveMemberError(res.error || 'Failed to save member.');
       }
@@ -246,54 +226,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   // --------------------------------------------------------------------------
-  // SUB-TAB 2: BOOK & SHEET SETUP STATE (WITH TARGET DATE ENGINE - TASK 6.1)
+  // SUB-TAB 2: BOOK & PACING SETUP STATE (WITH TARGET DATE ENGINE - TASK 6.1)
   // --------------------------------------------------------------------------
-  const isCurrentBookActive = useMemo(() => {
-    return books.some((b) => b.toLowerCase() === currentBook.toLowerCase());
-  }, [books, currentBook]);
+  const [selectedInitBook, setSelectedInitBook] = useState<string>(currentBook);
+  const isSelectedBookActive = useMemo(() => {
+    return books.some((b) => b.toLowerCase() === selectedInitBook.toLowerCase());
+  }, [books, selectedInitBook]);
   const [isInitializingSheet, setIsInitializingSheet] = useState(false);
   const [sheetOpNotice, setSheetOpNotice] = useState<string | null>(null);
 
   // Target Date Engine State (Task 6.1) - Strictly opt-in, no fabricated defaults
-  const [savedTargetDate, setSavedTargetDate] = useState<string>(() => {
-    return localStorage.getItem(`glbc_target_date_${currentBook}`) || '';
-  });
-  const [targetDateStr, setTargetDateStr] = useState<string>(() => {
-    return localStorage.getItem(`glbc_target_date_${currentBook}`) || '';
-  });
+  const [savedTargetDate, setSavedTargetDate] = useState<string>(() => readSavedTargetDate(currentBook));
+  const [targetDateStr, setTargetDateStr] = useState<string>(() => readSavedTargetDate(currentBook));
   const dateInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const saved = localStorage.getItem(`glbc_target_date_${currentBook}`) || '';
+    setSelectedInitBook(currentBook);
+    const saved = readSavedTargetDate(currentBook);
     setSavedTargetDate(saved);
     setTargetDateStr(saved);
   }, [currentBook]);
 
+  const targetStats = useMemo(() => {
+    const total = getBookTotalVerses(currentBook);
+    const completed = completedVerses ?? verses.filter((v) => v.status === 'Done').length;
+    return calculatePacingStats(targetDateStr, total, completed);
+  }, [targetDateStr, currentBook, verses, completedVerses]);
+
   const handleSaveTargetDate = () => {
+    if (!isSettingsEditable) {
+      showToast('warning', 'Read-only access: Updating target dates is restricted.');
+      return;
+    }
     if (!targetDateStr) {
       handleClearTargetDate();
       return;
     }
-    localStorage.setItem(`glbc_target_date_${currentBook}`, targetDateStr);
+    writeSavedTargetDate(currentBook, targetDateStr);
     setSavedTargetDate(targetDateStr);
-    window.dispatchEvent(new Event('storage'));
     setSheetOpNotice(`Target completion date locked as ${targetDateStr} for ${currentBook}.`);
   };
 
   const handleClearTargetDate = () => {
-    localStorage.removeItem(`glbc_target_date_${currentBook}`);
+    if (!isSettingsEditable) {
+      showToast('warning', 'Read-only access: Clearing target dates is restricted.');
+      return;
+    }
+    writeSavedTargetDate(currentBook, '');
     setSavedTargetDate('');
     setTargetDateStr('');
-    window.dispatchEvent(new Event('storage'));
     setSheetOpNotice(`Target completion date cleared for ${currentBook}.`);
   };
 
   const handleInitBookSubmit = async () => {
+    if (!isSettingsEditable) {
+      showToast('warning', 'Read-only access: Initializing books is restricted.');
+      return;
+    }
     setIsInitializingSheet(true);
     setSheetOpNotice(null);
     try {
-      await onInitBook(currentBook);
-      setSheetOpNotice(`Book "${currentBook}" initialized successfully in Google Sheets with all 18 colored columns and validations!`);
+      await onInitBook(selectedInitBook);
+      setSheetOpNotice(`Book "${selectedInitBook}" initialized successfully and is ready for translation!`);
     } catch (err) {
       setSheetOpNotice(`Error initializing book: ${String(err)}`);
     } finally {
@@ -305,6 +299,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // SUB-TAB 3: DRAFTER STUDIO & WORD IMPORT STATE (REUSED FROM DRAFTERPORTAL)
   // --------------------------------------------------------------------------
   const [templateChapter, setTemplateChapter] = useState<number>(currentChapter);
+  useEffect(() => {
+    setTemplateChapter(currentChapter);
+  }, [currentChapter, currentBook]);
   const [isDownloadingTemplate, setIsDownloadingTemplate] = useState<boolean>(false);
   const [isParsingDocx, setIsParsingDocx] = useState<boolean>(false);
   const [isImportingDocx, setIsImportingDocx] = useState<boolean>(false);
@@ -318,6 +315,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const totalChapters = getBookChaptersCount(currentBook);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isSettingsEditable) {
+      showToast('warning', 'Read-only access: Importing Word documents is restricted.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -332,7 +334,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setImportSuccessNotice(null);
 
       const blocks = await extractDocxBlocks(file);
-      const results = groupBlocksIntoVerses(blocks, currentBook, verses);
+      const results = await parseVersesWithChapterLookup(
+        (existing) => groupBlocksIntoVerses(blocks, currentBook, existing),
+        currentBook,
+        currentChapter,
+        verses,
+        team
+      );
 
       if (results.length === 0) {
         setDocxParseError('No verse sections found in the document. Ensure sections start with "Verse: Rom 1:1" and include "Proposed Reading:".');
@@ -348,18 +356,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleParsePasted = () => {
+  const handleParsePasted = async () => {
+    if (!isSettingsEditable) {
+      showToast('warning', 'Read-only access: Parsing pasted verses is restricted.');
+      return;
+    }
     if (!pastedText.trim()) {
       setDocxParseError('Please paste verse text to parse.');
       return;
     }
-    setDocxParseError(null);
-    setImportSuccessNotice(null);
-    const results = parsePastedText(pastedText, currentBook, verses);
-    if (results.length === 0) {
-      setDocxParseError('No verses could be detected in pasted text.');
-    } else {
-      setParsedVerses(results);
+    try {
+      setIsParsingDocx(true);
+      setDocxParseError(null);
+      setImportSuccessNotice(null);
+      const results = await parseVersesWithChapterLookup(
+        (existing) => parsePastedText(pastedText, currentBook, existing),
+        currentBook,
+        currentChapter,
+        verses,
+        team
+      );
+      if (results.length === 0) {
+        setDocxParseError('No verses could be detected in pasted text.');
+      } else {
+        setParsedVerses(results);
+      }
+    } catch (err) {
+      setDocxParseError('Failed to parse pasted text: ' + String(err));
+    } finally {
+      setIsParsingDocx(false);
     }
   };
 
@@ -371,6 +396,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleExecuteImport = async () => {
+    if (!isSettingsEditable) {
+      showToast('warning', 'Read-only access: Importing verses is restricted.');
+      return;
+    }
     if (!parsedVerses) return;
     const selected = parsedVerses.filter((v) => v.selectedForImport);
     if (selected.length === 0) {
@@ -382,7 +411,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setIsImportingDocx(true);
       setDocxParseError(null);
       await onImportSuccess(selected);
-      setImportSuccessNotice(`Successfully imported ${selected.length} verse(s) into Google Sheets!`);
+      setImportSuccessNotice(`Successfully imported ${selected.length} verse(s) into ${currentBook}!`);
       setParsedVerses(null);
       setPastedText('');
     } catch (err) {
@@ -413,7 +442,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             SETTINGS &amp; OPERATIONS
           </div>
           <h1>Translation Settings &amp; Operations Hub</h1>
-          <p>Centralized Google Sheets controls, team directory, drafter intake, and project reports</p>
+          <p>Manage team directory, book pacing setup, drafter intake, and project backups</p>
         </div>
 
         <div className="analytics-header-actions">
@@ -444,7 +473,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           }}
         >
           <Lock size={14} />
-          <span><b>Read-Only Observation View:</b> You can inspect settings and directory data. Modifications and sheet operations are restricted for your role.</span>
+          <span><b>Read-Only Observation View:</b> You can inspect settings and directory data. Modifications and administrative operations are restricted for your role.</span>
         </div>
       )}
 
@@ -507,7 +536,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           }}
         >
           <BookOpen size={16} />
-          <span>Book &amp; Sheet Setup</span>
+          <span>Books &amp; Pacing</span>
         </button>
 
         <button
@@ -558,6 +587,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             borderRadius: '50%',
             backgroundColor: isLiveConnected ? '#10b981' : '#f59e0b'
           }} />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('migration')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            padding: '0.65rem 1rem',
+            backgroundColor: activeSubTab === 'migration' ? '#0284c7' : 'transparent',
+            color: activeSubTab === 'migration' ? '#ffffff' : '#64748b',
+            border: 'none',
+            borderRadius: '0.5rem 0.5rem 0 0',
+            fontSize: '0.875rem',
+            fontWeight: 700,
+            cursor: 'pointer',
+            transition: 'all 0.15s ease'
+          }}
+        >
+          <Database size={16} />
+          <span>Firestore &amp; Backup</span>
         </button>
       </div>
 
@@ -624,13 +675,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button
                 type="button"
-                onClick={() => setEditingMember({
-                  name: '',
-                  phone: '',
-                  email: '',
-                  active: true,
-                  roles: ['Technical Reviewer']
-                })}
+                disabled={!isSettingsEditable}
+                onClick={() => {
+                  if (!isSettingsEditable) return;
+                  setBlockingWarningCount(null);
+                  setEditingMember(createEditingMemberDraft(null, currentBook, currentChapter));
+                }}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -642,44 +692,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   borderRadius: '0.375rem',
                   fontSize: '0.8125rem',
                   fontWeight: 600,
-                  cursor: 'pointer'
+                  cursor: !isSettingsEditable ? 'not-allowed' : 'pointer',
+                  opacity: !isSettingsEditable ? 0.5 : 1
                 }}
               >
                 <Plus size={15} />
                 Add Member
               </button>
 
-              <button
-                type="button"
-                onClick={handleSyncProtections}
-                disabled={isSyncingProtections}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '0.4rem',
-                  padding: '0.5rem 0.85rem',
-                  backgroundColor: '#059669',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: '0.375rem',
-                  fontSize: '0.8125rem',
-                  fontWeight: 600,
-                  cursor: isSyncingProtections ? 'not-allowed' : 'pointer'
-                }}
-                title="Lock role-specific columns in Google Sheets to assigned Google Emails"
-              >
-                {isSyncingProtections ? (
-                  <>
-                    <RefreshCw size={14} className="animate-spin" />
-                    Syncing Protections…
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck size={15} />
-                    Sync Column Protections
-                  </>
-                )}
-              </button>
+              {getBackendMode() === 'sheets' && (
+                <button
+                  type="button"
+                  onClick={handleSyncProtections}
+                  disabled={isSyncingProtections || !isSettingsEditable}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.4rem',
+                    padding: '0.5rem 0.85rem',
+                    backgroundColor: '#059669',
+                    color: '#ffffff',
+                    border: 'none',
+                    borderRadius: '0.375rem',
+                    fontSize: '0.8125rem',
+                    fontWeight: 600,
+                    cursor: (isSyncingProtections || !isSettingsEditable) ? 'not-allowed' : 'pointer',
+                    opacity: !isSettingsEditable ? 0.5 : 1
+                  }}
+                  title="Synchronize column edit protections when using legacy Google Sheets mode"
+                >
+                  {isSyncingProtections ? (
+                    <>
+                      <RefreshCw size={14} className="animate-spin" />
+                      Syncing Protections…
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck size={15} />
+                      Sync Column Protections
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
@@ -726,7 +780,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, color: 'var(--theme-text-muted)', marginBottom: '0.25rem' }}>Google Email (for Sheets access) *</label>
+                    <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, color: 'var(--theme-text-muted)', marginBottom: '0.25rem' }}>Google Sign-In Email *</label>
                     <input
                       type="email"
                       required
@@ -794,6 +848,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
+                <MemberScopeFields
+                  draft={editingMember}
+                  onChange={setEditingMember}
+                  blockingWarningCount={blockingWarningCount}
+                />
+
                 {saveMemberError && (
                   <p style={{ color: '#ef4444', fontSize: '0.8125rem', marginTop: '0.75rem' }}>{saveMemberError}</p>
                 )}
@@ -813,7 +873,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       cursor: isSavingMember ? 'not-allowed' : 'pointer'
                     }}
                   >
-                    {isSavingMember ? 'Saving…' : 'Save Member to ⚙ Config'}
+                    {isSavingMember ? 'Saving…' : 'Save Team Member'}
                   </button>
                   <button
                     type="button"
@@ -950,15 +1010,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <td style={{ padding: '0.75rem 1rem', textAlign: 'right' }}>
                       <button
                         type="button"
-                        onClick={() => setEditingMember({
-                          name: member.name,
-                          phone: member.phone,
-                          email: member.email,
-                          active: member.active,
-                          roles: member.roles,
-                          originalEmail: member.email,
-                          originalName: member.name
-                        })}
+                        disabled={!isSettingsEditable}
+                        onClick={() => {
+                          if (!isSettingsEditable) return;
+                          setBlockingWarningCount(null);
+                          setEditingMember(createEditingMemberDraft(member, currentBook, currentChapter));
+                        }}
                         style={{
                           padding: '0.3rem 0.6rem',
                           backgroundColor: 'var(--theme-box-bg, #f1f5f9)',
@@ -966,7 +1023,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           borderRadius: '0.25rem',
                           fontSize: '0.75rem',
                           fontWeight: 600,
-                          cursor: 'pointer',
+                          cursor: !isSettingsEditable ? 'not-allowed' : 'pointer',
+                          opacity: !isSettingsEditable ? 0.5 : 1,
                           color: 'var(--theme-text, #334155)'
                         }}
                       >
@@ -1017,8 +1075,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Sets the locked target completion date for {currentBook}. Synchronizes the running countdown, daily velocity, and pace status in Focus Mode and Coordinator Analytics.
                 </p>
                 {savedTargetDate ? (
-                  <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#10b981', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                    <CheckCircle2 size={13} /> Active Locked Target: <strong>{savedTargetDate}</strong>
+                  <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#10b981', display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                      <CheckCircle2 size={13} /> Active Locked Target: <strong>{savedTargetDate}</strong>
+                    </span>
+                    {targetStats.hasTargetDate && (
+                      <span style={{ color: 'var(--theme-text-muted)' }}>
+                        • {targetStats.isPast ? `${targetStats.daysOverdue}d overdue` : `${targetStats.daysRemaining}d left`} ·{' '}
+                        <strong style={{ color: '#2563eb' }}>{targetStats.requiredDailyPace} verses/day pace</strong>
+                      </span>
+                    )}
                   </div>
                 ) : (
                   <div style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text-muted)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
@@ -1031,6 +1097,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <input
                   ref={dateInputRef}
                   type="date"
+                  disabled={!isSettingsEditable}
                   value={targetDateStr}
                   onChange={(e) => setTargetDateStr(e.target.value)}
                   className="target-date-input"
@@ -1041,28 +1108,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     color: 'var(--theme-text, #0f172a)',
                     borderRadius: '0.375rem',
                     fontSize: '0.8125rem',
-                    fontWeight: 600
+                    fontWeight: 600,
+                    opacity: !isSettingsEditable ? 0.6 : 1
                   }}
                 />
                 <button
                   type="button"
                   onClick={handleSaveTargetDate}
-                  disabled={!targetDateStr || targetDateStr === savedTargetDate}
+                  disabled={!isSettingsEditable || !targetDateStr || targetDateStr === savedTargetDate}
                   style={{
                     padding: '0.5rem 0.85rem',
-                    backgroundColor: targetDateStr && targetDateStr !== savedTargetDate ? '#2563eb' : 'var(--theme-box-bg, #f1f5f9)',
-                    color: targetDateStr && targetDateStr !== savedTargetDate ? '#ffffff' : 'var(--theme-text-muted, #94a3b8)',
+                    backgroundColor: isSettingsEditable && targetDateStr && targetDateStr !== savedTargetDate ? '#2563eb' : 'var(--theme-box-bg, #f1f5f9)',
+                    color: isSettingsEditable && targetDateStr && targetDateStr !== savedTargetDate ? '#ffffff' : 'var(--theme-text-muted, #94a3b8)',
                     border: '1px solid var(--theme-border, #cbd5e1)',
                     borderRadius: '0.375rem',
                     fontSize: '0.8125rem',
                     fontWeight: 700,
-                    cursor: targetDateStr && targetDateStr !== savedTargetDate ? 'pointer' : 'default',
+                    cursor: isSettingsEditable && targetDateStr && targetDateStr !== savedTargetDate ? 'pointer' : 'default',
                     transition: 'all 0.15s ease'
                   }}
                 >
                   Save Target Date
                 </button>
-                {savedTargetDate && (
+                {savedTargetDate && isSettingsEditable && (
                   <button
                     type="button"
                     onClick={handleClearTargetDate}
@@ -1084,7 +1152,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          {/* Translation Sheet Status & 1-Click Initializer */}
+          {/* Book Status & 1-Click Initializer */}
           <div style={{
             background: 'var(--theme-card-bg, #ffffff)',
             borderRadius: '0.625rem',
@@ -1092,14 +1160,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             padding: '1.25rem 1.5rem',
             boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
           }}>
-            <h3 style={{ margin: '0 0 0.5rem 0', fontSize: '1rem', fontWeight: 700, color: 'var(--theme-text, #0f172a)' }}>
-              Translation Sheet Status &amp; Initializer
-            </h3>
-            <p style={{ margin: '0 0 1rem 0', fontSize: '0.8125rem', color: 'var(--theme-text-muted, #64748b)' }}>
-              Worksheet configuration in Google Sheets with complete 18-column colored schema, validations, and frozen panes for <strong>{currentBook}</strong>.
-            </p>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '0.75rem' }}>
+              <div>
+                <h3 style={{ margin: '0 0 0.25rem 0', fontSize: '1rem', fontWeight: 700, color: 'var(--theme-text, #0f172a)' }}>
+                  Book Status &amp; Initializer
+                </h3>
+                <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--theme-text-muted, #64748b)' }}>
+                  Check workspace readiness or initialize any of the 66 canonical books for <strong>{selectedInitBook}</strong>.
+                </p>
+              </div>
+              <select
+                value={selectedInitBook}
+                onChange={(e) => setSelectedInitBook(e.target.value)}
+                style={{
+                  padding: '0.5rem 0.75rem',
+                  border: '1px solid var(--theme-border, #cbd5e1)',
+                  borderRadius: '0.375rem',
+                  fontSize: '0.8125rem',
+                  fontWeight: 600,
+                  background: 'var(--theme-input-bg, #ffffff)',
+                  color: 'var(--theme-text, #0f172a)',
+                  minWidth: '220px'
+                }}
+              >
+                {CANONICAL_BOOKS.map((b) => (
+                  <option key={b.name} value={b.name}>
+                    {b.name} ({b.chaptersCount} ch, {b.versesCount} v)
+                  </option>
+                ))}
+              </select>
+            </div>
 
-            {isCurrentBookActive ? (
+            {isSelectedBookActive ? (
               <div style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -1112,10 +1204,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <CheckCircle2 size={22} color="#10b981" style={{ flexShrink: 0 }} />
                 <div>
                   <div style={{ fontSize: '0.875rem', fontWeight: 700, color: 'var(--theme-text, #0f172a)' }}>
-                    "{currentBook}" is active and initialized in Google Sheets
+                    "{selectedInitBook}" is active and initialized
                   </div>
                   <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: 'var(--theme-text-muted, #64748b)' }}>
-                    Worksheet tab, 18-column colored schema, dropdown validations, and column protections are synchronized.
+                    Canonical chapters, verse slots, workflow confirmations, and role permissions are active.
                   </p>
                 </div>
               </div>
@@ -1133,16 +1225,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }}>
                 <div>
                   <div style={{ fontSize: '0.875rem', fontWeight: 700, color: '#d97706' }}>
-                    ⚠️ "{currentBook}" is not yet initialized in Google Sheets
+                    ⚠️ "{selectedInitBook}" is not yet initialized in the workspace
                   </div>
                   <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: 'var(--theme-text-muted, #64748b)' }}>
-                    Click below to create the worksheet tab with 18-column colored schema, dropdown validations, and frozen panes.
+                    Click below to initialize canonical verse slots and review workflow stages for {selectedInitBook}.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleInitBookSubmit}
-                  disabled={isInitializingSheet}
+                  disabled={isInitializingSheet || !isSettingsEditable}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -1154,18 +1246,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     borderRadius: '0.375rem',
                     fontSize: '0.8125rem',
                     fontWeight: 700,
-                    cursor: isInitializingSheet ? 'not-allowed' : 'pointer'
+                    cursor: (isInitializingSheet || !isSettingsEditable) ? 'not-allowed' : 'pointer',
+                    opacity: !isSettingsEditable ? 0.5 : 1
                   }}
                 >
                   {isInitializingSheet ? (
                     <>
                       <RefreshCw size={14} className="animate-spin" />
-                      Initializing {currentBook}…
+                      Initializing {selectedInitBook}…
                     </>
                   ) : (
                     <>
                       <Zap size={14} />
-                      Initialize "{currentBook}" in Google Sheets
+                      Initialize "{selectedInitBook}"
                     </>
                   )}
                 </button>
@@ -1256,14 +1349,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </p>
 
                 <div
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    if (!isSettingsEditable) {
+                      showToast('warning', 'Read-only access: Word document upload is restricted.');
+                      return;
+                    }
+                    fileInputRef.current?.click();
+                  }}
                   style={{
                     border: '2px dashed var(--theme-border, #93c5fd)',
                     backgroundColor: 'var(--theme-box-bg, #eff6ff)',
                     borderRadius: '0.5rem',
                     padding: '2rem 1.5rem',
                     textAlign: 'center',
-                    cursor: 'pointer',
+                    cursor: !isSettingsEditable ? 'not-allowed' : 'pointer',
+                    opacity: !isSettingsEditable ? 0.55 : 1,
                     transition: 'all 0.15s ease'
                   }}
                 >
@@ -1463,12 +1563,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <h4 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 700, color: 'var(--theme-text, #0f172a)' }}>
                     Detected Verses ({parsedVerses.filter((v) => v.selectedForImport).length} of {parsedVerses.length} selected)
                   </h4>
-                  <small style={{ color: '#64748b' }}>Select verses to import directly into Google Sheets.</small>
+                  <small style={{ color: '#64748b' }}>Select verses to import directly into {currentBook}.</small>
                 </div>
                 <button
                   type="button"
                   onClick={handleExecuteImport}
-                  disabled={isImportingDocx}
+                  disabled={isImportingDocx || !isSettingsEditable}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -1480,10 +1580,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     borderRadius: '0.375rem',
                     fontWeight: 700,
                     fontSize: '0.8125rem',
-                    cursor: isImportingDocx ? 'not-allowed' : 'pointer'
+                    cursor: (isImportingDocx || !isSettingsEditable) ? 'not-allowed' : 'pointer',
+                    opacity: !isSettingsEditable ? 0.5 : 1
                   }}
                 >
-                  {isImportingDocx ? 'Writing to Google Sheets…' : 'Import Selected Verses to Sheets'}
+                  {isImportingDocx ? 'Saving Imported Verses…' : 'Import Selected Verses'}
                 </button>
               </div>
 
@@ -1519,10 +1620,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         fontWeight: 700
                       }}>
                         {pv.status === 'conflict'
-                          ? `⚠️ Row ${pv.existingRow} (has existing draft)`
+                          ? `⚠️ Existing draft present (${pv.verse})`
                           : pv.existingRow
-                          ? `✅ Matches Row ${pv.existingRow}`
-                          : '✨ New row will be created in Sheets'}
+                          ? `✅ Ready for ${pv.verse}`
+                          : `✨ Canonical slot ${pv.verse} will be filled`}
                       </span>
                     </div>
 
@@ -1573,21 +1674,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  <div style={{ padding: '0.75rem', borderRadius: '0.375rem', backgroundColor: '#fef9c3', border: '1px solid #fef08a' }}>
-                    <b style={{ color: '#854d0e' }}>Yellow:</b> English words omitted in Kannada are highlighted with yellow.
-                  </div>
-                  <div style={{ padding: '0.75rem', borderRadius: '0.375rem', backgroundColor: '#e0f2fe', border: '1px solid #bae6fd' }}>
-                    <b style={{ color: '#0369a1' }}>Blue / Turquoise:</b> Added words are highlighted with blue in Kannada verse.
-                  </div>
-                  <div style={{ padding: '0.75rem', borderRadius: '0.375rem', backgroundColor: '#fce7f3', border: '1px solid #fbcfe8' }}>
-                    <b style={{ color: '#9d174d' }}>Pink:</b> Corrected Kannada words are highlighted with pink.
-                  </div>
-                  <div style={{ padding: '0.75rem', borderRadius: '0.375rem', backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0' }}>
-                    <b style={{ color: '#475569' }}>Grey:</b> Italicized words to be highlighted with grey in Kannada &amp; English.
-                  </div>
-                  <div style={{ padding: '0.75rem', borderRadius: '0.375rem', backgroundColor: '#dcfce7', border: '1px solid #bbf7d0' }}>
-                    <b style={{ color: '#166534' }}>Green:</b> Incorrect Kannada word to be highlighted with green.
-                  </div>
+                  {OFFICIAL_COLOR_RULES.map((rule) => (
+                    <div key={rule.label} style={{ padding: '0.75rem', borderRadius: '0.375rem', backgroundColor: rule.bg, border: `1px solid ${rule.border}` }}>
+                      <b style={{ color: rule.text }}>{rule.label}:</b> {rule.meaning}
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -1599,78 +1690,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* 4. TAB CONTENT: CONNECTION & API STATUS                              */}
       {/* -------------------------------------------------------------------- */}
       {activeSubTab === 'connection' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-          <div style={{
-            background: 'var(--theme-card-bg, #ffffff)',
-            borderRadius: '0.625rem',
-            border: '1px solid var(--theme-border, #e2e8f0)',
-            padding: '1.25rem 1.5rem',
-            boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
-          }}>
-            <h3 style={{ margin: '0 0 0.5rem 0', fontSize: '1rem', fontWeight: 700, color: 'var(--theme-text, #0f172a)' }}>
-              Google Sheets Headless Bridge Connection
-            </h3>
-            <p style={{ margin: '0 0 1rem 0', fontSize: '0.8125rem', color: '#64748b' }}>
-              Configure and test the Google Apps Script Web App JSON API endpoint connecting this app to your Google Spreadsheet.
-            </p>
+        <ConnectionStatusCard
+          isLiveConnected={isLiveConnected}
+          onRefreshData={onRefreshData}
+          onOpenConnectionModal={onOpenConnectionModal}
+        />
+      )}
 
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '0.85rem 1.25rem',
-              borderRadius: '0.5rem',
-              backgroundColor: isLiveConnected ? '#f0fdf4' : '#fffbeb',
-              border: `1px solid ${isLiveConnected ? '#bbf7d0' : '#fde68a'}`,
-              marginBottom: '1rem'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
-                <span style={{
-                  width: '10px',
-                  height: '10px',
-                  borderRadius: '50%',
-                  backgroundColor: isLiveConnected ? '#22c55e' : '#f59e0b'
-                }} />
-                <div>
-                  <b style={{ color: isLiveConnected ? '#15803d' : '#b45309', fontSize: '0.875rem' }}>
-                    {isLiveConnected ? 'Connected to Live Google Spreadsheet' : 'Running in Offline / Demo Mode'}
-                  </b>
-                  <p style={{ margin: 0, fontSize: '0.75rem', color: isLiveConnected ? '#166534' : '#92400e' }}>
-                    {isLiveConnected ? 'All reviews, comments, and imports write directly to Google Sheets in real time.' : 'Using local canonical King James datasets and offline storage.'}
-                  </p>
-                </div>
-              </div>
-
-              {onOpenConnectionModal && (
-                <button
-                  type="button"
-                  onClick={onOpenConnectionModal}
-                  style={{
-                    padding: '0.45rem 0.85rem',
-                    backgroundColor: '#0f172a',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '0.375rem',
-                    fontSize: '0.8125rem',
-                    fontWeight: 600,
-                    cursor: 'pointer'
-                  }}
-                >
-                  Configure API URL
-                </button>
-              )}
-            </div>
-
-            <div style={{ borderTop: '1px solid var(--theme-border)', paddingTop: '1rem' }}>
-              <h4 style={{ margin: '0 0 0.5rem 0', fontSize: '0.875rem', fontWeight: 700, color: 'var(--theme-text)' }}>
-                Auto-Sync Installable Triggers
-              </h4>
-              <p style={{ margin: '0 0 0.75rem 0', fontSize: '0.8125rem', color: 'var(--theme-text-muted)' }}>
-                Whenever team members or Google emails are modified in the <code>⚙ Config</code> sheet, Google Apps Script automatically re-syncs column edit protections across all active translation sheets.
-              </p>
-            </div>
-          </div>
-        </div>
+      {/* -------------------------------------------------------------------- */}
+      {/* 5. TAB CONTENT: FIRESTORE MIGRATION & FREE JSON BACKUP               */}
+      {/* -------------------------------------------------------------------- */}
+      {activeSubTab === 'migration' && (
+        <MigrationBackupPanel onMigrationComplete={onRefreshData} />
       )}
     </div>
   );

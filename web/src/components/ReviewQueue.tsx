@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { VerseItem, TeamMember } from '../types';
+import { getVerseKey } from '../utils/verseKey';
 import { ArrowRight, CheckCircle2, Clock } from 'lucide-react';
 
 interface ReviewQueueProps {
@@ -99,7 +100,7 @@ export const ReviewQueue: React.FC<ReviewQueueProps> = ({
             const pending = isPendingForUser(v);
             return (
               <div
-                key={v.row}
+                key={getVerseKey(v)}
                 className="review-queue-card"
                 style={{
                   display: 'flex',

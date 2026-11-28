@@ -11,16 +11,18 @@ import {
   RotateCcw,
   Sparkles
 } from 'lucide-react';
-import { parseDrafterComments } from '../utils/drafterParser';
+import { parseDrafterComments, trimReadingHtml } from '../utils/drafterParser';
+import { isMemberScopedToVerse } from '../utils/approvalEngine';
 import { showToast } from '../utils/toast';
 import { useAuth } from '../contexts/AuthContext';
+import { getVerseKey, hasDrafterProposal } from '../utils/verseKey';
 
 interface FinalEditorViewProps {
   verses: VerseItem[];
   currentBook: string;
   team?: TeamMember[];
   currentUser?: TeamMember;
-  onSubmitFinal: (row: number, finalReading: string, confirm: 'Y' | 'N') => Promise<void>;
+  onSubmitFinal: (verseKey: string, finalReading: string, confirm: 'Y' | 'N') => Promise<void>;
 }
 
 type FinalFilter = 'needs_final' | 'finalized' | 'all';
@@ -50,7 +52,7 @@ export const FinalEditorView: React.FC<FinalEditorViewProps> = ({
   });
 
   const needsFinalVerses = useMemo(
-    () => verses.filter((v) => v.status === 'Needs Final' || (!v.confirms.final && v.confirms.comm)),
+    () => verses.filter((v) => hasDrafterProposal(v) && (v.status === 'Needs Final' || (!v.confirms.final && v.confirms.comm))),
     [verses]
   );
 
@@ -83,7 +85,7 @@ export const FinalEditorView: React.FC<FinalEditorViewProps> = ({
   React.useEffect(() => {
     if (activeVerse) {
       // Pre-fill with existing Final reading, or approved Committee conclusion (only if comm confirmed!), or Drafter proposed
-      let existing = activeVerse.reviews.final;
+      let existing = activeVerse.finalReading || activeVerse.reviews.final;
       if (!existing && activeVerse.confirms.comm && activeVerse.reviews.conclusion) {
         existing = activeVerse.reviews.conclusion;
       }
@@ -108,16 +110,26 @@ export const FinalEditorView: React.FC<FinalEditorViewProps> = ({
     );
   }
 
-  const isFinalized = activeVerse.confirms.final || activeVerse.status === 'Done';
+  const isWithinUserScope =
+    !activeVerse ||
+    !_currentUser ||
+    isMemberScopedToVerse(_currentUser, {
+      book: currentBook,
+      chapter: activeVerse.chapter,
+      verseNumber: activeVerse.verseNumber
+    });
+  const isFinalized = Boolean(activeVerse.confirms.final || activeVerse.finalLocked || activeVerse.status === 'Done');
+  const canModifyFinal = isFinalEditable && isWithinUserScope && !isFinalized;
 
   const handleSignOff = async () => {
-    if (!activeVerse || !finalReadingText.trim() || submitting || !isFinalEditable) {
+    if (!activeVerse || !finalReadingText.trim() || submitting || !canModifyFinal) {
       if (!isFinalEditable) showToast('warning', 'Read-only access: Final sign-off is restricted.');
+      else if (!isWithinUserScope) showToast('warning', `Read-only outside your assigned scope (${activeVerse?.verse}).`);
       else if (!finalReadingText.trim()) showToast('warning', 'Please enter or verify the Final Kannada Reading before sign-off.');
       return;
     }
     setSubmitting(true);
-    await onSubmitFinal(activeVerse.row, finalReadingText.trim(), 'Y');
+    await onSubmitFinal(getVerseKey(activeVerse), finalReadingText.trim(), 'Y');
     setSubmitting(false);
     setActionNotice(`🔒 Verse ${activeVerse.verse} officially signed off, locked, and marked Done!`);
 
@@ -128,9 +140,12 @@ export const FinalEditorView: React.FC<FinalEditorViewProps> = ({
   };
 
   const handleReturnToCommittee = async () => {
-    if (!activeVerse || submitting || !isFinalEditable) return;
+    if (!activeVerse || submitting || !canModifyFinal) {
+      if (!isWithinUserScope) showToast('warning', `Read-only outside your assigned scope (${activeVerse?.verse}).`);
+      return;
+    }
     setSubmitting(true);
-    await onSubmitFinal(activeVerse.row, finalReadingText.trim(), 'N');
+    await onSubmitFinal(getVerseKey(activeVerse), finalReadingText.trim(), 'N');
     setSubmitting(false);
     setActionNotice(`↩ Returned ${activeVerse.verse} to Committee.`);
     showToast('info', `Returned ${activeVerse.verse} to Committee for revisions.`);
@@ -178,7 +193,7 @@ ${finalReadingText || activeVerse.proposed}
           </div>
         </div>
 
-        {!isFinalEditable && (
+        {!canModifyFinal && (
           <div
             style={{
               backgroundColor: 'rgba(59, 130, 246, 0.1)',
@@ -194,7 +209,13 @@ ${finalReadingText || activeVerse.proposed}
             }}
           >
             <Lock size={14} />
-            <span><b>Read-Only Observation View:</b> You can view translations and deliberations. Final sign-off is restricted for your role.</span>
+            <span>
+              {!isWithinUserScope ? (
+                <><b>Read-Only Outside Scope:</b> {activeVerse.verse} is outside your assigned Book &amp; Chapter scope.</>
+              ) : (
+                <><b>Read-Only Observation View:</b> You can view translations and deliberations. Final sign-off is restricted for your role.</>
+              )}
+            </span>
           </div>
         )}
 
@@ -296,7 +317,7 @@ ${finalReadingText || activeVerse.proposed}
             <div
               className="audit-text kannada-audit"
               dangerouslySetInnerHTML={{
-                __html: activeVerse.proposedHtml || activeVerse.proposed
+                __html: activeVerse.proposedHtml ? trimReadingHtml(activeVerse.proposedHtml) : activeVerse.proposed
               }}
             />
             {/* Structured Back-Translation Word Pairs */}
@@ -385,6 +406,7 @@ ${finalReadingText || activeVerse.proposed}
                 <button
                   type="button"
                   className="btn-adopt"
+                  disabled={!canModifyFinal}
                   onClick={handleAdoptCommittee}
                   title="Copy Committee Conclusion"
                 >
@@ -393,6 +415,7 @@ ${finalReadingText || activeVerse.proposed}
                 <button
                   type="button"
                   className="btn-adopt"
+                  disabled={!canModifyFinal}
                   onClick={handleAdoptProposed}
                   title="Copy Drafter Proposed"
                 >
@@ -423,8 +446,9 @@ ${finalReadingText || activeVerse.proposed}
               placeholder="Enter final canonical Kannada reading..."
               value={finalReadingText}
               onChange={(e) => setFinalReadingText(e.target.value)}
+              readOnly={!canModifyFinal}
               rows={5}
-              style={{ fontSize: `${fontSize}px` }}
+              style={{ fontSize: `${fontSize}px`, opacity: canModifyFinal ? 1 : 0.78 }}
             />
 
             {/* Editorial Verification Checklist */}
@@ -434,6 +458,7 @@ ${finalReadingText || activeVerse.proposed}
                 <label className="checklist-label">
                   <input
                     type="checkbox"
+                    disabled={!canModifyFinal}
                     checked={checklist.faithful}
                     onChange={(e) => setChecklist({ ...checklist, faithful: e.target.checked })}
                   />
@@ -442,6 +467,7 @@ ${finalReadingText || activeVerse.proposed}
                 <label className="checklist-label">
                   <input
                     type="checkbox"
+                    disabled={!canModifyFinal}
                     checked={checklist.grammar}
                     onChange={(e) => setChecklist({ ...checklist, grammar: e.target.checked })}
                   />
@@ -450,6 +476,7 @@ ${finalReadingText || activeVerse.proposed}
                 <label className="checklist-label">
                   <input
                     type="checkbox"
+                    disabled={!canModifyFinal}
                     checked={checklist.theology}
                     onChange={(e) => setChecklist({ ...checklist, theology: e.target.checked })}
                   />
@@ -458,6 +485,7 @@ ${finalReadingText || activeVerse.proposed}
                 <label className="checklist-label">
                   <input
                     type="checkbox"
+                    disabled={!canModifyFinal}
                     checked={checklist.orthography}
                     onChange={(e) => setChecklist({ ...checklist, orthography: e.target.checked })}
                   />
@@ -473,7 +501,7 @@ ${finalReadingText || activeVerse.proposed}
                   <button
                     type="button"
                     className="btn-return-comm"
-                    disabled={submitting}
+                    disabled={submitting || !canModifyFinal}
                     onClick={handleReturnToCommittee}
                     title="Send back to Committee for changes"
                   >
@@ -486,11 +514,11 @@ ${finalReadingText || activeVerse.proposed}
                 <button
                   type="button"
                   className="btn-final-signoff"
-                  disabled={submitting}
+                  disabled={submitting || !canModifyFinal}
                   onClick={handleSignOff}
                 >
                   <Lock size={16} />
-                  <span>{isFinalized ? 'Update & Re-Lock Verse' : 'Final Sign-Off & Lock'}</span>
+                  <span>{isFinalized ? 'Finalized & Locked' : 'Final Sign-Off & Lock'}</span>
                 </button>
 
                 {isFinalized && (

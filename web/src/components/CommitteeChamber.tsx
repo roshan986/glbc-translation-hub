@@ -13,8 +13,10 @@ import {
   Send,
   Lock
 } from 'lucide-react';
-import { generateWhatsAppLink } from '../services/api';
-import { parseDrafterComments } from '../utils/drafterParser';
+import { generateWhatsAppLink } from '../utils/whatsapp';
+import { getVerseKey, hasDrafterProposal } from '../utils/verseKey';
+import { isMemberScopedToVerse } from '../utils/approvalEngine';
+import { parseDrafterComments, trimReadingHtml } from '../utils/drafterParser';
 import { showToast } from '../utils/toast';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -23,8 +25,8 @@ interface CommitteeChamberProps {
   currentBook: string;
   team: TeamMember[];
   currentUser?: TeamMember;
-  onApproveConsensus: (row: number, conclusion: string) => Promise<void>;
-  onRequestReReview: (row: number, notes: string) => Promise<void>;
+  onApproveConsensus: (verseKey: string, conclusion: string) => Promise<void>;
+  onRequestReReview: (verseKey: string, notes: string) => Promise<void>;
 }
 
 type CommitteeFilter = 'awaiting' | 'under_review' | 'all';
@@ -48,12 +50,12 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
 
   // Filter verses
   const awaitingVerses = useMemo(
-    () => verses.filter((v) => v.status === 'Awaiting Committee' || (!v.confirms.comm && v.confirms.tech && v.confirms.style && v.confirms.ortho && v.confirms.theo)),
+    () => verses.filter((v) => hasDrafterProposal(v) && (v.status === 'Awaiting Committee' || (!v.confirms.comm && v.confirms.tech && v.confirms.style && v.confirms.ortho && v.confirms.theo))),
     [verses]
   );
 
   const underReviewVerses = useMemo(
-    () => verses.filter((v) => v.status === 'Under Review' || (!v.confirms.comm && (v.confirms.tech || v.confirms.style || v.confirms.ortho || v.confirms.theo))),
+    () => verses.filter((v) => hasDrafterProposal(v) && (v.status === 'Under Review' || (!v.confirms.comm && (v.confirms.tech || v.confirms.style || v.confirms.ortho || v.confirms.theo)))),
     [verses]
   );
 
@@ -98,6 +100,17 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
     );
   }
 
+  const isWithinUserScope =
+    !activeVerse ||
+    !_currentUser ||
+    isMemberScopedToVerse(_currentUser, {
+      book: currentBook,
+      chapter: activeVerse.chapter,
+      verseNumber: activeVerse.verseNumber
+    });
+  const isFinalized = Boolean(activeVerse.confirms.final || activeVerse.finalLocked || activeVerse.status === 'Done');
+  const canModifyCommittee = isCommitteeEditable && isWithinUserScope && !isFinalized;
+
   const isAll4ReviewersApproved =
     activeVerse.confirms.tech &&
     activeVerse.confirms.style &&
@@ -108,7 +121,10 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
   const finalEditor = team.find((m) => m.role.toLowerCase().includes('final')) || team[0];
 
   const handleApprove = async () => {
-    if (!activeVerse || submitting || !isCommitteeEditable) return;
+    if (!activeVerse || submitting || !canModifyCommittee) {
+      if (!isWithinUserScope) showToast('warning', `Read-only outside your assigned scope (${activeVerse?.verse}).`);
+      return;
+    }
     setSubmitting(true);
     // If the text in the chamber is identical to the accumulated deliberation history,
     // do not re-send the history to avoid duplicate appending in the cell
@@ -116,7 +132,7 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
       ? ''
       : conclusionText.trim();
 
-    await onApproveConsensus(activeVerse.row, textToSend);
+    await onApproveConsensus(getVerseKey(activeVerse), textToSend);
     setSubmitting(false);
     setActionNotice('✅ Committee consensus approved! Verse advanced to "Needs Final".');
 
@@ -127,13 +143,16 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
   };
 
   const handleReturnReReview = async () => {
-    if (!isCommitteeEditable) return;
+    if (!canModifyCommittee) {
+      if (!isWithinUserScope) showToast('warning', `Read-only outside your assigned scope (${activeVerse.verse}).`);
+      return;
+    }
     if (!conclusionText.trim()) {
       showToast('warning', 'Please provide guidance notes explaining what needs re-review.');
       return;
     }
     setSubmitting(true);
-    await onRequestReReview(activeVerse.row, conclusionText.trim());
+    await onRequestReReview(getVerseKey(activeVerse), conclusionText.trim());
     setSubmitting(false);
     setActionNotice('🔄 Returned for re-review with committee guidance notes.');
   };
@@ -199,7 +218,7 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
           </div>
         </div>
 
-        {!isCommitteeEditable && (
+        {!canModifyCommittee && (
           <div
             style={{
               backgroundColor: 'rgba(59, 130, 246, 0.1)',
@@ -215,7 +234,13 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
             }}
           >
             <Lock size={14} />
-            <span><b>Read-Only Observation View:</b> You can view committee consensus deliberations. Confirmations are restricted for your role.</span>
+            <span>
+              {!isWithinUserScope ? (
+                <><b>Read-Only Outside Scope:</b> {activeVerse.verse} is outside your assigned Book &amp; Chapter scope.</>
+              ) : (
+                <><b>Read-Only Observation View:</b> You can view committee consensus deliberations. Confirmations are restricted for your role.</>
+              )}
+            </span>
           </div>
         )}
 
@@ -337,7 +362,7 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
               className="source-text proposed-kannada"
               style={{ fontSize: `${fontSize}px` }}
               dangerouslySetInnerHTML={{
-                __html: activeVerse.proposedHtml || activeVerse.proposed
+                __html: activeVerse.proposedHtml ? trimReadingHtml(activeVerse.proposedHtml) : activeVerse.proposed
               }}
             />
           </div>
@@ -402,7 +427,7 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
               <div
                 className="drafter-notes-body"
                 dangerouslySetInnerHTML={{
-                  __html: activeVerse.drafterCmtHtml || activeVerse.drafterCmt
+                  __html: activeVerse.drafterCmtHtml ? trimReadingHtml(activeVerse.drafterCmtHtml) : activeVerse.drafterCmt
                 }}
               />
             </div>
@@ -530,15 +555,16 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
                 <button
                   type="button"
                   onClick={handleCopyProposed}
+                  disabled={!canModifyCommittee}
                   style={{
                     padding: '0.2rem 0.5rem',
                     fontSize: '0.6875rem',
                     fontWeight: 600,
-                    backgroundColor: '#d97706',
+                    backgroundColor: canModifyCommittee ? '#d97706' : '#94a3b8',
                     color: '#ffffff',
                     border: 'none',
                     borderRadius: '0.25rem',
-                    cursor: 'pointer',
+                    cursor: canModifyCommittee ? 'pointer' : 'not-allowed',
                     whiteSpace: 'nowrap'
                   }}
                 >
@@ -552,8 +578,14 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
               placeholder="Enter authoritative Kannada translation conclusion or adopt drafter reading..."
               value={conclusionText}
               onChange={(e) => setConclusionText(e.target.value)}
+              readOnly={!canModifyCommittee}
               rows={4}
-              style={{ fontFamily: "'Noto Sans Kannada', sans-serif", fontSize: '1rem', lineHeight: '1.6' }}
+              style={{
+                fontFamily: "'Noto Sans Kannada', sans-serif",
+                fontSize: '1rem',
+                lineHeight: '1.6',
+                opacity: canModifyCommittee ? 1 : 0.78
+              }}
             />
 
             <div className="conclusion-footer">
@@ -573,7 +605,7 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
                 <button
                   type="button"
                   className="btn-return"
-                  disabled={submitting}
+                  disabled={submitting || !canModifyCommittee}
                   onClick={handleReturnReReview}
                   title="Request reviewers to re-evaluate"
                 >
@@ -583,7 +615,7 @@ export const CommitteeChamber: React.FC<CommitteeChamberProps> = ({
                 <button
                   type="button"
                   className="btn-approve-consensus"
-                  disabled={submitting}
+                  disabled={submitting || !canModifyCommittee}
                   onClick={handleApprove}
                 >
                   <CheckCircle2 size={16} /> Approve Consensus (Y)

@@ -64,13 +64,14 @@ export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
           <b style={{ fontSize: '0.8125rem', color: 'var(--theme-text)' }}>REVIEWER SHORTCUTS</b>
           {[
-            { key: 'Y / Enter', desc: 'Approve current verse for your active role' },
+            { key: 'Enter', desc: 'Approve current verse for your active role' },
             { key: 'Space / →', desc: 'Skip to next verse without confirming' },
             { key: '←', desc: 'Return to previous verse' },
             { key: 'J', desc: 'Open visual verse jump grid' },
-            { key: 'E', desc: 'Focus comment box to suggest an edit' },
-            { key: 'Ctrl + Enter', desc: 'Submit comment and write to Sheets' },
-            { key: 'A⁻ / A⁺', desc: 'Scale Kannada text size (16px – 36px)' }
+            { key: 'E', desc: 'Focus deliberation comment box' },
+            { key: 'Ctrl + Enter', desc: 'Submit comment or deliberation note' },
+            { key: 'Ctrl + B', desc: 'Collapse or expand navigation sidebar' },
+            { key: 'A⁻ / A⁺', desc: 'Scale Kannada text size (13px – 30px)' }
           ].map((sc, i) => (
             <div
               key={i}
@@ -94,12 +95,12 @@ export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
           <b style={{ fontSize: '0.8125rem', color: 'var(--theme-text)' }}>STAGE PROGRESSION</b>
           <div style={{ fontSize: '0.8125rem', color: 'var(--theme-text-muted)', display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
-            <div>🔴 <b>Not Started</b>: Proposed text empty or Drafter not confirmed.</div>
-            <div>🟡 <b>Awaiting Review</b>: Drafter confirmed ("Y"); ready for 4 reviewers.</div>
-            <div>🟡 <b>Under Review</b>: 1 to 3 reviewers confirmed ("Y").</div>
-            <div>🟡 <b>Awaiting Committee</b>: All 4 reviewers confirmed; awaiting committee.</div>
-            <div>🟡 <b>Needs Final</b>: Committee confirmed; awaiting Final Editor.</div>
-            <div>✅ <b>Done</b>: Final reading present and confirmed ("Y"). Locked!</div>
+            <div><b>1. Not Started</b> — No proposed Kannada draft uploaded yet.</div>
+            <div><b>2. Awaiting Review</b> — Draft uploaded; ready for the 4 review disciplines.</div>
+            <div><b>3. Under Review</b> — 1 to 3 review disciplines have approved.</div>
+            <div><b>4. Awaiting Committee</b> — All 4 disciplines approved; awaiting committee consensus.</div>
+            <div><b>5. Needs Final</b> — Committee consensus reached; awaiting Final Editor sign-off.</div>
+            <div><b>6. Done</b> — Final canonical reading signed off and locked.</div>
           </div>
         </div>
 

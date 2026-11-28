@@ -10,7 +10,8 @@ import type {
 import { SAMPLE_VERSES, SAMPLE_TEAM, SAMPLE_ANALYTICS } from '../data/sampleData';
 import { parseAllReviewsToComments } from '../utils/commentSync';
 import { computeVerseApprovals } from '../utils/approvalEngine';
-import { getKjvChapterVerses, getBookTotalVerses } from './kjvService';
+import { getKjvChapterVerses, getBookTotalVerses, getCanonicalReferenceVerses, mergeWithCanonicalChapter } from './kjvService';
+export { getCanonicalReferenceVerses };
 
 let cachedTeam: TeamMember[] = SAMPLE_TEAM;
 let cachedActiveBooks: string[] = ['Romans'];
@@ -238,44 +239,6 @@ function normalizeVerse(v: VerseItem): VerseItem {
   };
 }
 
-export async function getCanonicalReferenceVerses(book: string, chapter = 1): Promise<VerseItem[]> {
-  const kjvVerses = await getKjvChapterVerses(book, chapter);
-  if (!kjvVerses || kjvVerses.length === 0) {
-    return [];
-  }
-  return kjvVerses.map((kv) => ({
-    row: kv.verseNumber + 1,
-    verse: `${book} ${chapter}:${kv.verseNumber}`,
-    chapter,
-    verseNumber: kv.verseNumber,
-    status: 'Not Started' as const,
-    oldReading: kv.text,
-    proposed: '',
-    drafterCmt: '',
-    version: '1.0',
-    lastEdited: '',
-    confirms: {
-      drafter: false,
-      tech: false,
-      style: false,
-      ortho: false,
-      theo: false,
-      comm: false,
-      final: false
-    },
-    reviews: {
-      tech: '',
-      style: '',
-      ortho: '',
-      theo: '',
-      conclusion: '',
-      final: ''
-    },
-    comments: [],
-    isReferenceOnly: true
-  }));
-}
-
 export async function fetchVerses(book = 'Romans', chapter?: number): Promise<VerseItem[]> {
   const chNum = chapter || 1;
   const memKey = `${book.toLowerCase()}:${chNum}`;
@@ -332,7 +295,7 @@ export async function fetchVerses(book = 'Romans', chapter?: number): Promise<Ve
     const res = await fetch(url.toString(), { redirect: 'follow' });
     const data = await res.json();
     if (data.success && Array.isArray(data.verses) && data.verses.length > 0) {
-      const normalized = data.verses.map(normalizeVerse);
+      const normalized = await mergeWithCanonicalChapter(book, chNum, data.verses.map(normalizeVerse), true);
       verseMemoryCache.set(memKey, normalized);
       if (typeof window !== 'undefined') {
         try {
@@ -654,43 +617,7 @@ export async function saveMemberApi(member: {
   }
 }
 
-/**
- * Generates dynamic wa.me link with contextual message matching the active verse state
- * and deep-links directly to the exact verse card in the web app
- */
-export function generateWhatsAppLink(
-  phone: string,
-  verseRef: string,
-  book: string,
-  status: string,
-  roleNeeded: string,
-  recipientName: string,
-  chapter?: number
-): string {
-  const cleanPhone = phone.replace(/[^0-9]/g, '');
-  const baseUrl = typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : 'https://glbc-hub.vercel.app';
-  
-  // Extract chapter from verseRef if not passed directly (e.g. "Rom 1:5" -> 1)
-  let chap = chapter;
-  if (!chap) {
-    const m = verseRef.match(/(\d+):/);
-    if (m) chap = parseInt(m[1], 10);
-  }
-
-  const deepLink = `${baseUrl}?book=${encodeURIComponent(book)}${chap ? `&chapter=${chap}` : ''}&verse=${encodeURIComponent(verseRef)}`;
-
-  const message = `Hello ${recipientName}! 🙏
-GLBC Translation Update:
-📖 Book: ${book}
-📍 Verse: ${verseRef}
-🏷️ Current Status: ${status}
-⚡ Action needed: ${roleNeeded}
-
-👉 Review & Approve directly in GLBC Hub:
-${deepLink}`;
-
-  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
-}
+export { generateWhatsAppLink } from '../utils/whatsapp';
 
 export interface InitialBundle {
   books: string[];
@@ -796,33 +723,9 @@ export async function fetchInitialBundle(book = 'Romans', chapter = 1): Promise<
   return bundle;
 }
 
-/**
- * Generates formatted text summary for coordinator weekly WhatsApp broadcast
- * (Migrates Google Sheets "Generate Weekly Summary" menu action)
- */
-export function generateWeeklySummaryText(book: string, analytics: BookAnalytics): string {
-  const { total, completed, completionRate, stages, bottlenecks } = analytics;
-  const underReviewTotal = stages.underReview + stages.awaitingReview;
-
-  return `📊 *GLBC Translation — Weekly Progress Report*
-📖 *Book: ${book}*
-━━━━━━━━━━━━━━━━━━━━━━
-✅ *Completed (Done):* ${completed} / ${total} verses (${completionRate}%)
-🟡 *Under Review:* ${underReviewTotal} verses
-🟡 *Awaiting Committee:* ${stages.awaitingCommittee} verses
-🟡 *Needs Final Sign-Off:* ${stages.needsFinal} verses
-🔴 *Not Started:* ${stages.notStarted} verses
-
-⚠️ *Current Reviewer Bottlenecks:*
-• Orthographic: ${bottlenecks.orthographic} pending
-• Style & Language: ${bottlenecks.style} pending
-• Technical: ${bottlenecks.technical} pending
-• Theological: ${bottlenecks.theological} pending
-
-━━━━━━━━━━━━━━━━━━━━━━
-🌐 *Review directly on the Web App:*
-${typeof window !== 'undefined' ? window.location.origin : 'https://glbc-hub.vercel.app'}?book=${encodeURIComponent(book)}`;
-}
+// generateWeeklySummaryText has been moved to utils/reporting.ts (CAR-01).
+// Re-exported here for backward compatibility only.
+export { generateWeeklySummaryText } from '../utils/reporting';
 
 // ================================================================
 //  RBAC & SECURITY CONSOLE APIS (Tasks 6.3 & 6.5)

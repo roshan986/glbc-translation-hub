@@ -50,15 +50,15 @@ export const ApprovalImpactModal: React.FC<ApprovalImpactModalProps> = ({
           title: `Confirm ${stageTitle} Approval?`,
           subtitle: `You are approving as ${roleName} (${userName}).`,
           yImpacts: [
-            `Writes "Y" to your discipline confirmation column in Google Sheets.`,
-            `Appends your reviewer observations into the shared deliberation thread.`,
-            `When all 4 reviewers (Tech, Style, Ortho, Theo) confirm "Y", this verse automatically advances to the Committee Chamber for consensus.`,
+            `Records your "Y" approval for this discipline and shows your "✓ Approved (Y)" badge.`,
+            `Saves your reviewer observations (if entered) into the shared deliberation thread.`,
+            `When all active reviewers in the 4 disciplines (Tech, Style, Ortho, Theo) confirm "Y", this verse advances to the Committee Chamber for consensus.`,
             nextVerseRef ? `Automatically advances your screen to next pending verse (${nextVerseRef}).` : `Completes all pending verses for your role in this chapter!`
           ],
           nImpacts: [
-            `Leaves confirmation as "N" (blank) in Google Sheets.`,
+            `Keeps your discipline confirmation as Pending ("N").`,
             `Verse remains under active review—you or fellow team members can continue dialogue.`,
-            `Your comment (if written) can still be posted without locking stage approval.`
+            `Your comment (if written) can still be posted without confirming stage approval.`
           ],
           yButtonText: 'Y — Confirm Approval & Advance',
           nButtonText: 'N — Keep Under Review (Cancel)',
@@ -71,15 +71,15 @@ export const ApprovalImpactModal: React.FC<ApprovalImpactModalProps> = ({
           title: `Confirm Committee Consensus Verdict?`,
           subtitle: `You are confirming consensus on behalf of the Translation Committee.`,
           yImpacts: [
-            `Writes "Y" to Committee Confirm (Col P) in Google Sheets.`,
-            `Formally approves the Kannada consensus rendering in Column O.`,
-            `Advances this verse to the Final Editor (David) for canonical publication sign-off.`,
+            `Records your Committee confirmation ("Y") and shows your "✓ Approved (Y)" badge.`,
+            `Formally approves the Committee consensus summary for this verse.`,
+            `Advances this verse to the Final Editor for canonical publication sign-off.`,
             nextVerseRef ? `Automatically steps to the next verse awaiting committee review (${nextVerseRef}).` : `All chapter verses completed by Committee!`
           ],
           nImpacts: [
-            `Leaves Committee Confirm as "N" in Google Sheets.`,
+            `Keeps Committee confirmation as Pending ("N").`,
             `Verse remains open in Committee Chamber for further debate or clarification with reviewers.`,
-            `Discussion thread remains unlocked for new observations.`
+            `Discussion thread remains open for new observations.`
           ],
           yButtonText: 'Y — Confirm Committee Verdict',
           nButtonText: 'N — Continue Deliberation (Cancel)',
@@ -92,14 +92,14 @@ export const ApprovalImpactModal: React.FC<ApprovalImpactModalProps> = ({
           title: `Publish & Lock Canonical Reading?`,
           subtitle: `Final Editorial Sign-Off for canonical publication.`,
           yImpacts: [
-            `Writes "Y" to Final Confirm (Col R) and publishes the official Kannada text into Column Q.`,
-            `Turns verse status in Col A to "✅ Done" (highlighted green with white text).`,
-            `Locks all 18 columns for this row in Google Sheets to safeguard against accidental edits.`,
+            `Records Final Confirmation ("Y") and publishes the official Kannada reading for this verse.`,
+            `Marks the verse status as "✅ Done" in translation progress and analytics.`,
+            `Locks this verse against accidental edits to safeguard the published text.`,
             nextVerseRef ? `Advances you to next pending publication (${nextVerseRef}).` : `All chapter verses published and finalized!`
           ],
           nImpacts: [
-            `Leaves Final Confirm as "N" in Google Sheets.`,
-            `Verse does NOT turn green and will not be locked.`,
+            `Keeps Final Confirmation as Pending ("N").`,
+            `Verse is not marked as Done and remains open for editing.`,
             `Allows further stylistic polishing or doctrinal re-examination.`
           ],
           yButtonText: 'Y — Publish & Finalize Canonical Verse',
@@ -135,8 +135,9 @@ export const ApprovalImpactModal: React.FC<ApprovalImpactModalProps> = ({
           borderRadius: '0.875rem',
           maxWidth: '560px',
           width: '100%',
+          maxHeight: '90vh',
+          overflowY: 'auto',
           boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
-          overflow: 'hidden',
           border: '1px solid var(--theme-border, #cbd5e1)'
         }}
         onClick={(e) => e.stopPropagation()}
@@ -306,7 +307,7 @@ export const ApprovalImpactModal: React.FC<ApprovalImpactModalProps> = ({
             {isSubmitting ? (
               <>
                 <span style={{ display: 'inline-block', width: '12px', height: '12px', border: '2px solid #ffffff', borderTopColor: 'transparent', borderRadius: '50%', animation: 'spin 0.6s linear infinite' }} />
-                <span>Writing to Google Sheets…</span>
+                <span>Saving translation decision…</span>
               </>
             ) : (
               <>

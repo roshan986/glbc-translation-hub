@@ -13,30 +13,23 @@ import {
   AlertCircle,
   RefreshCw
 } from 'lucide-react';
-import type { TeamMember } from '../types';
+import type { MemberScope, TeamMember } from '../types';
 import { getSmartInitials, getRoleAvatarHex } from '../utils/userUtils';
+import { countBlockingPendingVersesForMember, getBackendMode } from '../services/firestoreService';
+import { useAuth } from '../contexts/AuthContext';
+import { MemberScopeFields } from './MemberScopeFields';
+import {
+  ALL_ROLES,
+  ROLE_COLORS,
+  groupTeamMembers,
+  filterGroupedTeam,
+  createEditingMemberDraft,
+  buildMemberScopeFromDraft,
+  type EditingMemberDraft,
+  type SupportedRole
+} from '../utils/settingsHelpers';
 
-export const ALL_ROLES = [
-  'Drafter',
-  'Technical Reviewer',
-  'Style & Language Reviewer',
-  'Orthographic Reviewer',
-  'Theological Reviewer',
-  'Committee',
-  'Final Editor'
-] as const;
-
-export type SupportedRole = typeof ALL_ROLES[number];
-
-const ROLE_COLORS: Record<string, { bg: string; text: string; border: string }> = {
-  'Drafter': { bg: '#eff6ff', text: '#1d4ed8', border: '#bfdbfe' },
-  'Technical Reviewer': { bg: '#f5f3ff', text: '#6d28d9', border: '#ddd6fe' },
-  'Style & Language Reviewer': { bg: '#ecfeff', text: '#0e7490', border: '#a5f3fc' },
-  'Orthographic Reviewer': { bg: '#fdf4ff', text: '#a21caf', border: '#f5d0fe' },
-  'Theological Reviewer': { bg: '#fff1f2', text: '#be123c', border: '#fecdd3' },
-  'Committee': { bg: '#fff7ed', text: '#c2410c', border: '#ffedd5' },
-  'Final Editor': { bg: '#f0fdf4', text: '#15803d', border: '#bbf7d0' }
-};
+export { ALL_ROLES, type SupportedRole };
 
 interface TeamManagementModalProps {
   isOpen: boolean;
@@ -49,6 +42,7 @@ interface TeamManagementModalProps {
     email: string;
     active: boolean;
     roles: string[];
+    scope?: MemberScope;
     originalEmail?: string;
     originalName?: string;
   }) => Promise<{ success: boolean; message?: string; error?: string }>;
@@ -62,103 +56,42 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
   onSaveMember,
   onSyncProtections
 }) => {
+  const { canEdit } = useAuth();
+  const isSettingsEditable = canEdit('settings');
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
-  const [editingMember, setEditingMember] = useState<{
-    name: string;
-    email: string;
-    phone: string;
-    active: boolean;
-    roles: string[];
-    originalEmail?: string;
-    originalName?: string;
-    isNew?: boolean;
-  } | null>(null);
+  const [editingMember, setEditingMember] = useState<(EditingMemberDraft & { isNew?: boolean }) | null>(null);
+  const [blockingWarningCount, setBlockingWarningCount] = useState<number | null>(null);
 
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [toastMessage, setToastMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Group members by email/name so people with multiple roles appear as a single unified card
-  const unifiedMembers = useMemo(() => {
-    const map = new Map<string, {
-      name: string;
-      email: string;
-      phone: string;
-      active: boolean;
-      avatar?: string;
-      avatarColor?: string;
-      roles: Set<string>;
-    }>();
-
-    team.forEach((m) => {
-      const key = (m.email && m.email.trim()) ? m.email.toLowerCase().trim() : m.name.toLowerCase().trim();
-      if (!map.has(key)) {
-        map.set(key, {
-          name: m.name,
-          email: m.email || '',
-          phone: m.phone || '',
-          active: m.active !== false,
-          avatar: m.avatar,
-          avatarColor: m.avatarColor,
-          roles: new Set(m.roles && m.roles.length > 0 ? m.roles : (m.role ? [m.role] : []))
-        });
-      } else {
-        const existing = map.get(key)!;
-        if (m.role) existing.roles.add(m.role);
-        if (m.roles) m.roles.forEach((r) => existing.roles.add(r));
-        if (m.phone && !existing.phone) existing.phone = m.phone;
-        if (m.active !== undefined) existing.active = m.active !== false;
-      }
-    });
-
-    return Array.from(map.values()).map((item) => ({
-      ...item,
-      roles: Array.from(item.roles)
-    }));
-  }, [team]);
+  const unifiedMembers = useMemo(() => groupTeamMembers(team), [team]);
 
   // Filtered members list
-  const filteredMembers = useMemo(() => {
-    return unifiedMembers.filter((m) => {
-      const matchesSearch =
-        m.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        m.email.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        m.phone.includes(searchQuery) ||
-        m.roles.some((r) => r.toLowerCase().includes(searchQuery.toLowerCase()));
-
-      if (!matchesSearch) return false;
-
-      if (roleFilter === 'all') return true;
-      if (roleFilter === 'active') return m.active;
-      if (roleFilter === 'inactive') return !m.active;
-
-      return m.roles.some((r) => r.toLowerCase().includes(roleFilter.toLowerCase()));
-    });
-  }, [unifiedMembers, searchQuery, roleFilter]);
+  const filteredMembers = useMemo(
+    () => filterGroupedTeam(unifiedMembers, searchQuery, roleFilter),
+    [unifiedMembers, searchQuery, roleFilter]
+  );
 
   const handleOpenAdd = () => {
-    setEditingMember({
-      name: '',
-      email: '',
-      phone: '',
-      active: true,
-      roles: ['Theological Reviewer'],
-      isNew: true
-    });
+    if (!isSettingsEditable) {
+      showToast('error', 'Read-only access: Adding team members is restricted.');
+      return;
+    }
+    setBlockingWarningCount(null);
+    setEditingMember({ ...createEditingMemberDraft(null, 'Romans', 1), isNew: true });
   };
 
   const handleOpenEdit = (m: typeof unifiedMembers[0]) => {
-    setEditingMember({
-      name: m.name,
-      email: m.email,
-      phone: m.phone,
-      active: m.active,
-      roles: m.roles.length > 0 ? [...m.roles] : ['Drafter'],
-      originalEmail: m.email,
-      originalName: m.name,
-      isNew: false
-    });
+    if (!isSettingsEditable) {
+      showToast('error', 'Read-only access: Editing team members is restricted.');
+      return;
+    }
+    setBlockingWarningCount(null);
+    setEditingMember({ ...createEditingMemberDraft(m, 'Romans', 1), isNew: false });
   };
 
   const handleToggleRoleInEditor = (role: string) => {
@@ -179,13 +112,17 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isSettingsEditable) {
+      showToast('error', 'Read-only access: Modifying team members is restricted.');
+      return;
+    }
     if (!editingMember) return;
     if (!editingMember.name.trim()) {
       showToast('error', 'Please enter member name.');
       return;
     }
     if (!editingMember.email.trim()) {
-      showToast('error', 'Please enter Google email address for column permissions.');
+      showToast('error', 'Please enter Google email address.');
       return;
     }
     if (editingMember.roles.length === 0) {
@@ -195,7 +132,27 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
 
     setIsSaving(true);
     try {
+      if (
+        editingMember.wasActive &&
+        !editingMember.active &&
+        editingMember.email.trim() &&
+        getBackendMode() === 'firestore' &&
+        blockingWarningCount === null
+      ) {
+        const impact = await countBlockingPendingVersesForMember(
+          editingMember.email.trim(),
+          editingMember.roles,
+          team
+        );
+        if (impact.blockingCount > 0) {
+          setBlockingWarningCount(impact.blockingCount);
+          setIsSaving(false);
+          return;
+        }
+      }
+
       const primaryRole = editingMember.roles[0];
+      const scope = buildMemberScopeFromDraft(editingMember);
       const res = await onSaveMember({
         name: editingMember.name.trim(),
         role: primaryRole,
@@ -203,6 +160,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
         email: editingMember.email.trim().toLowerCase(),
         active: editingMember.active,
         roles: editingMember.roles,
+        scope,
         originalEmail: editingMember.originalEmail,
         originalName: editingMember.originalName
       });
@@ -210,6 +168,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
       if (res.success) {
         showToast('success', res.message || `Member ${editingMember.name} saved successfully!`);
         setEditingMember(null);
+        setBlockingWarningCount(null);
       } else {
         showToast('error', res.error || 'Failed to save member.');
       }
@@ -221,11 +180,15 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
   };
 
   const handleSyncProtectionsNow = async () => {
+    if (!isSettingsEditable) {
+      showToast('error', 'Read-only access: Syncing protections is restricted.');
+      return;
+    }
     setIsSyncing(true);
     try {
       const res = await onSyncProtections();
       if (res.success) {
-        showToast('success', res.message || 'Column protections successfully synced in Google Sheets!');
+        showToast('success', res.message || 'Access permissions synchronized successfully!');
       } else {
         showToast('error', res.error || 'Failed to sync column protections.');
       }
@@ -334,7 +297,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                 Team Directory &amp; Role Access Control
               </h2>
               <p style={{ fontSize: '0.75rem', color: 'var(--theme-text-muted)', margin: '2px 0 0 0' }}>
-                Synced directly with <b>⚙ Config</b> sheet &bull; Grants native Google Sheets column edit permissions
+                Manage active translation team members, assigned roles, and workflow access
               </p>
             </div>
           </div>
@@ -342,6 +305,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <button
               type="button"
+              disabled={!isSettingsEditable}
               onClick={handleOpenAdd}
               style={{
                 display: 'inline-flex',
@@ -354,7 +318,8 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                 borderRadius: '0.375rem',
                 fontSize: '0.8125rem',
                 fontWeight: 700,
-                cursor: 'pointer',
+                cursor: !isSettingsEditable ? 'not-allowed' : 'pointer',
+                opacity: !isSettingsEditable ? 0.5 : 1,
                 transition: 'all 0.15s ease'
               }}
             >
@@ -431,28 +396,31 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={isSyncing}
-              onClick={handleSyncProtectionsNow}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.35rem',
-                padding: '0.45rem 0.85rem',
-                backgroundColor: 'var(--theme-card-bg)',
-                border: '1px solid var(--theme-border)',
-                borderRadius: '0.5rem',
-                fontSize: '0.75rem',
-                fontWeight: 700,
-                color: 'var(--theme-text)',
-                cursor: isSyncing ? 'not-allowed' : 'pointer'
-              }}
-              title="Force sync column permissions across all book sheets"
-            >
-              <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
-              {isSyncing ? 'Syncing Protections…' : 'Sync Protections'}
-            </button>
+            {getBackendMode() === 'sheets' && (
+              <button
+                type="button"
+                disabled={isSyncing || !isSettingsEditable}
+                onClick={handleSyncProtectionsNow}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.35rem',
+                  padding: '0.45rem 0.85rem',
+                  backgroundColor: 'var(--theme-card-bg)',
+                  border: '1px solid var(--theme-border)',
+                  borderRadius: '0.5rem',
+                  fontSize: '0.75rem',
+                  fontWeight: 700,
+                  color: 'var(--theme-text)',
+                  cursor: (isSyncing || !isSettingsEditable) ? 'not-allowed' : 'pointer',
+                  opacity: !isSettingsEditable ? 0.5 : 1
+                }}
+                title="Force sync column permissions across all book sheets"
+              >
+                <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
+                {isSyncing ? 'Syncing Protections…' : 'Sync Protections'}
+              </button>
+            )}
           </div>
 
           {/* Role Filter Chips */}
@@ -559,7 +527,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginTop: '0.2rem', fontSize: '0.75rem', color: 'var(--theme-text-muted)' }}>
                       {m.email && (
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }} title="Google Email used for Sheet column permissions">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }} title="Google Sign-In Email">
                           <Mail size={12} color="#94a3b8" />
                           <span style={{ fontFamily: 'monospace' }}>{m.email}</span>
                         </span>
@@ -615,6 +583,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
                   <button
                     type="button"
+                    disabled={!isSettingsEditable}
                     onClick={() => handleOpenEdit(m)}
                     style={{
                       display: 'inline-flex',
@@ -627,7 +596,8 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                       color: 'var(--theme-text)',
                       fontSize: '0.75rem',
                       fontWeight: 600,
-                      cursor: 'pointer'
+                      cursor: !isSettingsEditable ? 'not-allowed' : 'pointer',
+                      opacity: !isSettingsEditable ? 0.5 : 1
                     }}
                   >
                     <Edit2 size={13} />
@@ -655,7 +625,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <ShieldCheck size={16} color="#15803d" />
             <span>
-              <b>Column Protections:</b> Each role locks corresponding columns to active Google Account emails in Google Sheets.
+              <b>Role-Based Access:</b> Each member signs in with their Google Account email to access their assigned review stages.
             </span>
           </div>
 
@@ -697,6 +667,8 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
               style={{
                 width: '100%',
                 maxWidth: '520px',
+                maxHeight: '85vh',
+                overflowY: 'auto',
                 backgroundColor: 'var(--theme-card-bg)',
                 borderRadius: '0.75rem',
                 boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.3)',
@@ -731,7 +703,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                   required
                   value={editingMember.name}
                   onChange={(e) => setEditingMember({ ...editingMember, name: e.target.value })}
-                  placeholder="e.g. Dr. Paul Anand"
+                  placeholder="e.g. Scholar Name"
                   style={{
                     width: '100%',
                     padding: '0.5rem 0.75rem',
@@ -748,14 +720,14 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
 
               <div>
                 <label style={{ display: 'block', fontSize: '0.75rem', fontWeight: 700, color: 'var(--theme-text-muted)', marginBottom: '0.25rem' }}>
-                  GOOGLE ACCOUNT EMAIL (Required for Sheet Permissions)
+                  GOOGLE ACCOUNT EMAIL (Required for Sign-In)
                 </label>
                 <input
                   type="email"
                   required
                   value={editingMember.email}
                   onChange={(e) => setEditingMember({ ...editingMember, email: e.target.value })}
-                  placeholder="e.g. paul.anand@gmail.com"
+                  placeholder="e.g. scholar@gmail.com"
                   style={{
                     width: '100%',
                     padding: '0.5rem 0.75rem',
@@ -770,7 +742,7 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                   }}
                 />
                 <small style={{ color: 'var(--theme-text-muted)', fontSize: '0.6875rem', marginTop: '2px', display: 'block' }}>
-                  Must be an active Google email so Google Sheets locks editing to this user.
+                  Used for Google Sign-In authentication and role permissions across the workspace.
                 </small>
               </div>
 
@@ -845,6 +817,13 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
                 />
                 <b>Active Member</b> (Decheck to temporarily disable access without deleting)
               </label>
+
+              <MemberScopeFields
+                draft={editingMember}
+                onChange={setEditingMember}
+                blockingWarningCount={blockingWarningCount}
+                compact
+              />
 
               {/* Form Action Buttons */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.5rem', borderTop: '1px solid var(--theme-border)', paddingTop: '1rem' }}>

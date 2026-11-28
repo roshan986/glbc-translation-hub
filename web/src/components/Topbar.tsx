@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, HelpCircle, ChevronDown, Sparkles, Users, Database, LogOut, Shield } from 'lucide-react';
+import { BookOpen, HelpCircle, ChevronDown, Sparkles, Users, LogOut, Shield } from 'lucide-react';
 import type { TeamMember } from '../types';
 import { getBookTotalVerses } from '../services/kjvService';
 import { getSmartInitials, getRoleAvatarColor } from '../utils/userUtils';
@@ -15,11 +15,13 @@ interface TopbarProps {
   onOpenHelp: () => void;
   onOpenAssistant?: () => void;
   isLiveConnected: boolean;
-  onOpenConnection: () => void;
   onOpenTeamModal?: () => void;
   onOpenSettings?: (subtab?: 'team' | 'books' | 'drafter' | 'connection') => void;
   totalVerses?: number;
   isSuperAdmin?: boolean;
+  previewRoleMode?: boolean;
+  onTogglePreviewRole?: (enabled: boolean) => void;
+  backendMode?: 'firestore' | 'sheets';
   onSignOut?: () => void;
   availableRoles?: string[];
   onChangeRole?: (role: string) => void;
@@ -36,17 +38,24 @@ export const Topbar: React.FC<TopbarProps> = ({
   onOpenHelp,
   onOpenAssistant,
   isLiveConnected,
-  onOpenConnection,
   onOpenTeamModal,
   onOpenSettings: _onOpenSettings,
   totalVerses,
   isSuperAdmin = false,
+  previewRoleMode = false,
+  onTogglePreviewRole,
+  backendMode = 'sheets',
   onSignOut,
   availableRoles,
   onChangeRole
 }) => {
   const [showUserDropdown, setShowUserDropdown] = React.useState(false);
+  const [avatarFailed, setAvatarFailed] = React.useState(false);
   const dropdownRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    setAvatarFailed(false);
+  }, [currentUser.avatar, currentUser.email]);
 
   React.useEffect(() => {
     if (!showUserDropdown) return;
@@ -68,9 +77,27 @@ export const Topbar: React.FC<TopbarProps> = ({
     };
   }, [showUserDropdown]);
 
+  const isLiveSync = backendMode === 'firestore' || isLiveConnected;
+
+  const renderUserAvatar = () => (
+    <span className={`avatar ${currentUser.avatarColor || getRoleAvatarColor(currentUser.role)}`}>
+      {!avatarFailed && currentUser.avatar && currentUser.avatar.startsWith('http') ? (
+        <img
+          src={currentUser.avatar}
+          alt={currentUser.name}
+          referrerPolicy="no-referrer"
+          onError={() => setAvatarFailed(true)}
+          style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }}
+        />
+      ) : (
+        getSmartInitials(currentUser.name)
+      )}
+    </span>
+  );
+
   return (
     <header className="topbar">
-      {/* Left: Brand with Centered Title & Interactive Live Sheet Connected Pill */}
+      {/* Left: Brand with Centered Title & Plain Live Sync Status Indicator */}
       <div className="topbar-left" style={{ display: 'flex', alignItems: 'center', gap: '0.875rem' }}>
         <a className="brand" href="#home" aria-label="GLBC Translation Hub home" style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
           <span className="brand-mark">
@@ -83,9 +110,8 @@ export const Topbar: React.FC<TopbarProps> = ({
           </span>
         </a>
 
-        {/* Live Sheet Connected Pill immediately to the right of Title */}
-        <button
-          onClick={onOpenConnection}
+        {/* Passive Live Sync Status Pill (no cloud/firestore/sheets technical jargon) */}
+        <span
           className="btn-live-connection"
           style={{
             display: 'inline-flex',
@@ -93,15 +119,15 @@ export const Topbar: React.FC<TopbarProps> = ({
             gap: '0.35rem',
             padding: '0.25rem 0.65rem',
             borderRadius: '9999px',
-            border: `1px solid ${isLiveConnected ? '#065f46' : '#78350f'}`,
-            backgroundColor: isLiveConnected ? '#064e3b' : '#451a03',
-            color: isLiveConnected ? '#a7f3d0' : '#fde68a',
+            border: `1px solid ${isLiveSync ? '#065f46' : '#78350f'}`,
+            backgroundColor: isLiveSync ? '#064e3b' : '#451a03',
+            color: isLiveSync ? '#a7f3d0' : '#fde68a',
             fontSize: '0.6875rem',
             fontWeight: 600,
-            cursor: 'pointer',
-            transition: 'all 0.15s ease'
+            cursor: 'default',
+            userSelect: 'none'
           }}
-          title={isLiveConnected ? 'Live Google Sheet Connected (Click to configure)' : 'Demo Mode (Click to connect Live Sheet)'}
+          title={isLiveSync ? 'Real-time workspace sync active' : 'Offline sample workspace'}
         >
           <span
             className="live-status-dot"
@@ -109,16 +135,15 @@ export const Topbar: React.FC<TopbarProps> = ({
               width: '0.45rem',
               height: '0.45rem',
               borderRadius: '9999px',
-              backgroundColor: isLiveConnected ? '#10b981' : '#f59e0b',
-              boxShadow: isLiveConnected ? '0 0 6px rgba(16, 185, 129, 0.6)' : 'none',
+              backgroundColor: isLiveSync ? '#10b981' : '#f59e0b',
+              boxShadow: isLiveSync ? '0 0 6px rgba(16, 185, 129, 0.6)' : 'none',
               flexShrink: 0
             }}
           />
-          <Database size={13} style={{ flexShrink: 0 }} />
           <span className="live-status-text">
-            {isLiveConnected ? 'Live Sheet Connected' : 'Demo Mode (Click to Connect)'}
+            {isLiveSync ? 'Live Sync' : 'Sample Mode'}
           </span>
-        </button>
+        </span>
       </div>
 
       {/* Center: Book Select with Total Verses */}
@@ -129,9 +154,6 @@ export const Topbar: React.FC<TopbarProps> = ({
         }}
         style={{
           cursor: onOpenBookModal ? 'pointer' : 'default',
-          position: 'absolute',
-          left: '50%',
-          transform: 'translateX(-50%)',
           display: 'flex',
           alignItems: 'center',
           gap: '0.5rem',
@@ -141,7 +163,8 @@ export const Topbar: React.FC<TopbarProps> = ({
           border: '1px solid #334155',
           color: '#e2e8f0',
           boxShadow: '0 1px 3px rgba(0, 0, 0, 0.25)',
-          transition: 'all 0.15s ease'
+          transition: 'all 0.15s ease',
+          flexShrink: 0
         }}
         title="Change Book or Chapter (Click to open picker)"
       >
@@ -186,17 +209,7 @@ export const Topbar: React.FC<TopbarProps> = ({
             onClick={() => setShowUserDropdown(!showUserDropdown)}
             title={`Account: ${currentUser.name} (${currentUser.role})`}
           >
-            <span className={`avatar ${currentUser.avatarColor || getRoleAvatarColor(currentUser.role)}`}>
-              {currentUser.avatar && currentUser.avatar.startsWith('http') ? (
-                <img
-                  src={currentUser.avatar}
-                  alt={currentUser.name}
-                  style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }}
-                />
-              ) : (
-                currentUser.avatar || getSmartInitials(currentUser.name)
-              )}
-            </span>
+            {renderUserAvatar()}
             <span className="profile-copy">
               <span style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                 <b style={{ color: '#f8fafc' }}>{currentUser.name}</b>
@@ -259,17 +272,7 @@ export const Topbar: React.FC<TopbarProps> = ({
                   borderBottom: '1px solid var(--theme-border)'
                 }}
               >
-                <span className={`avatar ${currentUser.avatarColor || getRoleAvatarColor(currentUser.role)}`}>
-                  {currentUser.avatar && currentUser.avatar.startsWith('http') ? (
-                    <img
-                      src={currentUser.avatar}
-                      alt={currentUser.name}
-                      style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }}
-                    />
-                  ) : (
-                    currentUser.avatar || getSmartInitials(currentUser.name)
-                  )}
-                </span>
+                {renderUserAvatar()}
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
                     <b style={{ fontSize: '0.875rem', color: 'var(--theme-text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -296,8 +299,29 @@ export const Topbar: React.FC<TopbarProps> = ({
               {/* or all 7 roles if verified as Super Admin with the secret PIN.     */}
               {/* =================================================================== */}
               <div style={{ marginBottom: '0.75rem' }}>
-                <div style={{ fontSize: '0.6875rem', fontWeight: 700, color: 'var(--theme-text-muted)', marginBottom: '0.375rem', letterSpacing: '0.05em' }}>
-                  {isSuperAdmin ? 'SUPER ADMIN: SWITCH ACTIVE ROLE' : 'SWITCH ACTIVE ROLE'}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', marginBottom: '0.375rem' }}>
+                  <span style={{ fontSize: '0.6875rem', fontWeight: 700, color: 'var(--theme-text-muted)', letterSpacing: '0.05em' }}>
+                    {isSuperAdmin && previewRoleMode ? 'PREVIEWING ANY ROLE (ADMIN)' : 'SWITCH ACTIVE ROLE'}
+                  </span>
+                  {isSuperAdmin && onTogglePreviewRole && (
+                    <button
+                      type="button"
+                      onClick={() => onTogglePreviewRole(!previewRoleMode)}
+                      style={{
+                        fontSize: '0.6875rem',
+                        fontWeight: 700,
+                        padding: '0.125rem 0.45rem',
+                        borderRadius: '0.25rem',
+                        border: `1px solid ${previewRoleMode ? '#f59e0b' : 'var(--theme-border)'}`,
+                        backgroundColor: previewRoleMode ? 'rgba(245, 158, 11, 0.15)' : 'var(--theme-box-bg)',
+                        color: previewRoleMode ? '#f59e0b' : 'var(--theme-text-muted)',
+                        cursor: 'pointer'
+                      }}
+                      title="Toggle between your assigned Config roles and previewing all 7 roles"
+                    >
+                      {previewRoleMode ? 'Exit Preview' : 'Preview Any Role'}
+                    </button>
+                  )}
                 </div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
                   {(availableRoles && availableRoles.length > 0 ? availableRoles : [currentUser.role]).map((r) => {

@@ -16,9 +16,17 @@ import {
   Sliders,
   Lock
 } from 'lucide-react';
-import { generateWeeklySummaryText } from '../services/api';
+import { generateWeeklySummaryText } from '../utils/reporting';
 import { CoordinatorWhatsAppModal } from './CoordinatorWhatsAppModal';
 import { calculatePacingStats } from '../utils/pacingEngine';
+import {
+  ANALYTICS_STAGE_CONFIGS as STAGE_CONFIGS,
+  ANALYTICS_BOTTLENECK_CONFIGS as BOTTLENECK_CONFIGS,
+  getBottleneckCount,
+  getAssignedMembersForStage,
+  countUniqueActiveMembers,
+  isAnalyticsBookUninitialized
+} from '../utils/analyticsHelpers';
 import { showToast } from '../utils/toast';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -29,68 +37,6 @@ interface AnalyticsViewProps {
   availableBooks?: string[];
   onNavigateToSettings?: () => void;
   onRefresh?: () => void;
-}
-
-// ─── Stage funnel definition ───────────────────────────────────────────────
-const STAGE_CONFIGS = [
-  {
-    label: '1. Not Started',
-    desc: 'Draft text or drafter confirmation pending',
-    key: 'notStarted' as const,
-    color: 'var(--analytics-stage-grey)'
-  },
-  {
-    label: '2. Awaiting Review',
-    desc: 'Drafter confirmed (Y), waiting for 1st reviewer',
-    key: 'awaitingReview' as const,
-    color: 'var(--analytics-stage-blue-lt)'
-  },
-  {
-    label: '3. Under Active Review',
-    desc: '1–3 reviewers confirmed (Tech, Style, Ortho, Theo)',
-    key: 'underReview' as const,
-    color: 'var(--analytics-stage-blue)'
-  },
-  {
-    label: '4. Awaiting Committee',
-    desc: 'All 4 reviewers confirmed, ready for consensus',
-    key: 'awaitingCommittee' as const,
-    color: 'var(--analytics-stage-amber)'
-  },
-  {
-    label: '5. Needs Final Editor',
-    desc: 'Committee confirmed (Y), awaiting Final Editor sign-off',
-    key: 'needsFinal' as const,
-    color: 'var(--analytics-stage-orange)'
-  },
-  {
-    label: '6. Completed (Done)',
-    desc: 'Final Reading entered & Final Confirm is Y',
-    key: 'done' as const,
-    color: 'var(--analytics-stage-green)'
-  }
-] as const;
-
-// ─── Bottleneck card definition ─────────────────────────────────────────────
-const BOTTLENECK_CONFIGS = [
-  { key: 'orthographic', title: 'Orthographic Review' },
-  { key: 'style',        title: 'Style & Language Review' },
-  { key: 'technical',   title: 'Technical Review' },
-  { key: 'theological', title: 'Theological Review' },
-  { key: 'committee',   title: 'Committee Consensus' },
-  { key: 'final',       title: 'Final Editor Sign-Off' }
-] as const;
-
-type BottleneckKey = typeof BOTTLENECK_CONFIGS[number]['key'];
-
-function getBottleneckCount(
-  key: BottleneckKey,
-  bottlenecks: BookAnalytics['bottlenecks'],
-  stages: BookAnalytics['stages']
-): number {
-  if (key === 'committee') return bottlenecks.committee || stages.awaitingCommittee;
-  if (key === 'final') return bottlenecks.finalEditor || stages.needsFinal;
-  return bottlenecks[key as keyof typeof bottlenecks] ?? 0;
 }
 
 // ─── Main Component ──────────────────────────────────────────────────────────
@@ -137,37 +83,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   };
 
   // Match both primary role and all secondary roles, active team members only
-  const getAssignedMembers = (roleKey: string): TeamMember[] => {
-    const k = roleKey.toLowerCase();
-    return team.filter((m) => {
-      if (m.active === false) return false;
-      const combinedRoles = [...(m.roles || []), m.role].map((r) => r.toLowerCase());
-      return combinedRoles.some((r) => {
-        if (k === 'orthographic') return r.includes('ortho');
-        if (k === 'style')        return r.includes('style') || r.includes('lang');
-        if (k === 'technical')   return r.includes('tech');
-        if (k === 'theological') return r.includes('theo');
-        if (k === 'committee')   return r.includes('comm');
-        if (k === 'final')       return r.includes('final') || r.includes('edit');
-        return false;
-      });
-    });
-  };
+  const getAssignedMembers = (roleKey: string): TeamMember[] =>
+    getAssignedMembersForStage(team, roleKey);
 
   // ── Derived KPI values ────────────────────────────────────────────────────
   const remaining = Math.max(0, total - completed);
 
   // Active team members count (unique people, not role rows)
-  const uniqueActiveMembers = useMemo(() => {
-    const seen = new Set<string>();
-    return team.filter((m) => {
-      if (m.active === false) return false;
-      const key = m.email || m.name;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    }).length;
-  }, [team]);
+  const uniqueActiveMembers = useMemo(() => countUniqueActiveMembers(team), [team]);
 
   // Pipeline health: verses that are "in motion" (not stuck at Not Started, not done)
   const inMotion = stages.awaitingReview + stages.underReview + stages.awaitingCommittee + stages.needsFinal;
@@ -177,10 +100,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return calculatePacingStats(targetDateStr, total, completed);
   }, [targetDateStr, total, completed]);
 
-  // ── Check if Book is Uninitialized (Sheet not created in Google Sheets) ──
-  const isBookUninitialized =
-    analytics.isUninitialized ||
-    (availableBooks && availableBooks.length > 0 && !availableBooks.includes(currentBook));
+  // ── Check if Book is Uninitialized ──
+  const isBookUninitialized = isAnalyticsBookUninitialized(analytics, currentBook, availableBooks);
 
   if (isBookUninitialized) {
     return (
@@ -242,7 +163,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               {currentBook} has not been initialized yet
             </h3>
             <p style={{ fontSize: '0.875rem', color: 'var(--theme-text-muted)', margin: 0, lineHeight: 1.6 }}>
-              No worksheet for <strong>{currentBook}</strong> exists in Google Sheets yet. To begin drafting, reviewer assignments, and track live analytics, initialize this book sheet in Settings.
+              Translation workspace for <strong>{currentBook}</strong> has not been initialized yet. To begin drafting, reviewer assignments, and live analytics, initialize this book in Settings.
             </p>
           </div>
 
@@ -577,7 +498,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     </>
                   ) : (
                     <span className="analytics-unassigned-warning">
-                      ⚠️ No active team member assigned in ⚙ Config
+                      ⚠️ No active team member assigned in Team Directory
                     </span>
                   )}
                 </div>

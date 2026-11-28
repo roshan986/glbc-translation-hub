@@ -7,6 +7,26 @@ export type ReviewerRole =
   | 'COMM'
   | 'FINAL';
 
+export type DisciplineKey = 'tech' | 'style' | 'ortho' | 'theo' | 'comm';
+
+export interface BookChapterRange {
+  book: string;
+  startChapter: number;
+  endChapter: number;
+  startVerse?: number;
+  endVerse?: number;
+}
+
+export interface MemberScope {
+  mode: 'all' | 'custom';
+  ranges?: BookChapterRange[];
+  effectiveFrom?: {
+    book: string;
+    chapter: number;
+    verseNumber?: number;
+  };
+}
+
 export interface TeamMember {
   name: string;
   role: string;
@@ -16,6 +36,7 @@ export interface TeamMember {
   avatar?: string;
   avatarColor?: string;
   roles?: string[]; // All assigned roles for this person across multiple Config sheet rows
+  scope?: MemberScope;
 }
 
 export interface AuthUser {
@@ -28,6 +49,8 @@ export interface AuthUser {
   matchedMember: TeamMember | null;
   activeRole: string;
   availableRoles: string[];
+  realRoles?: string[];
+  isPreviewMode?: boolean;
 }
 
 export interface VerseConfirms {
@@ -79,18 +102,38 @@ export interface VerseApprovals {
   comm: RoleApprovalStatus;
 }
 
+export interface ReviewerApprovalRecord {
+  status: 'Y' | 'N';
+  memberName: string;
+  email: string;
+  updatedAt?: string;
+  note?: string;
+}
+
+export interface StageSnapshotRecord {
+  locked: boolean;
+  completedAt?: string;
+  approvedBy: Array<{ name: string; email: string }>;
+}
+
 export interface CommentItem {
   id: string;
+  discipline?: DisciplineKey | 'final';
   authorName: string;
+  authorEmail?: string;
   authorRole: string;
   avatarColor?: string;
   timeAgo: string;
   text: string;
   isApproval?: boolean;
+  approvalStatus?: 'Y' | 'N';
+  deleted?: boolean;
 }
 
 export interface VerseItem {
   row: number;
+  verseId?: string; // e.g. "1_1"
+  book?: string;
   verse: string; // e.g. "Rom 1:1"
   chapter: number;
   verseNumber: number;
@@ -100,15 +143,32 @@ export interface VerseItem {
   proposedHtml?: string;
   drafterCmt: string;
   drafterCmtHtml?: string;
+  drafterName?: string;
+  drafterEmail?: string;
   version: string;
   lastEdited: string;
   confirms: VerseConfirms;
   reviews: VerseReviews;
+  reviewerApprovals?: Partial<Record<DisciplineKey, Record<string, ReviewerApprovalRecord>>>;
+  stageSnapshots?: Partial<Record<DisciplineKey | 'drafter' | 'final', StageSnapshotRecord>>;
+  finalReading?: string;
+  finalReadingHtml?: string;
+  finalLocked?: boolean;
   wordPairs?: WordPair[];
   notes?: InvestigationNote[];
   comments?: CommentItem[];
   approvals?: VerseApprovals;
   isReferenceOnly?: boolean;
+  isMissingDraft?: boolean;
+}
+
+export interface MemberStageBottlenecks {
+  tech: number;
+  style: number;
+  ortho: number;
+  theo: number;
+  comm: number;
+  final: number;
 }
 
 export interface BookAnalytics {
@@ -133,11 +193,13 @@ export interface BookAnalytics {
     committee: number;
     finalEditor: number;
   };
+  memberBottlenecks?: Record<string, MemberStageBottlenecks>;
 }
 
 export interface RichTextRunPayload {
   text: string;
   color?: string | null;
+  highlight?: string | null;
   bold?: boolean;
   italic?: boolean;
 }

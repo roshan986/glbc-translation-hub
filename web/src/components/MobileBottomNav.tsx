@@ -10,11 +10,13 @@ import {
   Palette,
   Users,
   ChevronDown,
-  ChevronRight
+  ChevronRight,
+  Shield
 } from 'lucide-react';
 import type { ActiveTab, BgTheme } from '../types';
 import type { TeamMember } from '../types';
 import { getSmartInitials, getRoleAvatarColor } from '../utils/userUtils';
+import { useAuth } from '../contexts/AuthContext';
 
 interface MobileBottomNavProps {
   activeTab: ActiveTab;
@@ -51,6 +53,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   onToggleFloatingProgress,
   onOpenTeamModal
 }) => {
+  const { canView, hasAdminAccess } = useAuth();
   const [showMenuSheet, setShowMenuSheet] = useState(false);
   const [reviewersExpanded, setReviewersExpanded] = useState(true);
   const [committeeExpanded, setCommitteeExpanded] = useState(true);
@@ -114,100 +117,134 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', height: '3.5rem', width: '100%' }}>
-          {/* 1. Focus Mode Tab */}
-          <button
-            type="button"
-            className="mobile-nav-btn"
-            onClick={() => onTabChange('focus')}
-            style={{
-              flex: 1,
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '0.2rem',
-              background: 'none',
-              border: 'none',
-              outline: 'none',
-              WebkitTapHighlightColor: 'transparent',
-              cursor: 'pointer',
-              color: activeTab === 'focus' ? 'var(--theme-accent, #2563eb)' : 'var(--theme-text-muted, #64748b)',
-              position: 'relative'
-            }}
-          >
-            <Eye size={18} strokeWidth={activeTab === 'focus' ? 2.4 : 1.8} />
-            <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'focus' ? 700 : 500 }}>
-              Focus
-            </span>
-            {pendingCount > 0 && (
-              <span
-                style={{
-                  position: 'absolute',
-                  top: '4px',
-                  right: 'calc(50% - 16px)',
-                  width: '8px',
-                  height: '8px',
-                  borderRadius: '50%',
-                  backgroundColor: '#ef4444',
-                  border: '1.5px solid var(--theme-card-bg, #ffffff)'
-                }}
-              />
-            )}
-          </button>
+          {/* 1. Focus Mode Tab (RBAC-Gated) */}
+          {canView('focus') && (
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => onTabChange('focus')}
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.2rem',
+                background: 'none',
+                border: 'none',
+                outline: 'none',
+                WebkitTapHighlightColor: 'transparent',
+                cursor: 'pointer',
+                color: activeTab === 'focus' ? 'var(--theme-accent, #2563eb)' : 'var(--theme-text-muted, #64748b)',
+                position: 'relative'
+              }}
+            >
+              <Eye size={18} strokeWidth={activeTab === 'focus' ? 2.4 : 1.8} />
+              <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'focus' ? 700 : 500 }}>
+                Focus
+              </span>
+              {pendingCount > 0 && (
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: '4px',
+                    right: 'calc(50% - 16px)',
+                    width: '8px',
+                    height: '8px',
+                    borderRadius: '50%',
+                    backgroundColor: '#ef4444',
+                    border: '1.5px solid var(--theme-card-bg, #ffffff)'
+                  }}
+                />
+              )}
+            </button>
+          )}
 
-          {/* 2. Analytics Tab */}
-          <button
-            type="button"
-            className="mobile-nav-btn"
-            onClick={() => onTabChange('analytics')}
-            style={{
-              flex: 1,
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '0.2rem',
-              background: 'none',
-              border: 'none',
-              outline: 'none',
-              WebkitTapHighlightColor: 'transparent',
-              cursor: 'pointer',
-              color: activeTab === 'analytics' ? 'var(--theme-accent, #2563eb)' : 'var(--theme-text-muted, #64748b)'
-            }}
-          >
-            <BarChart3 size={18} strokeWidth={activeTab === 'analytics' ? 2.4 : 1.8} />
-            <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'analytics' ? 700 : 500 }}>
-              Analytics
-            </span>
-          </button>
+          {/* 2. Analytics Tab (RBAC-Gated) */}
+          {canView('analytics') && (
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => onTabChange('analytics')}
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.2rem',
+                background: 'none',
+                border: 'none',
+                outline: 'none',
+                WebkitTapHighlightColor: 'transparent',
+                cursor: 'pointer',
+                color: activeTab === 'analytics' ? 'var(--theme-accent, #2563eb)' : 'var(--theme-text-muted, #64748b)'
+              }}
+            >
+              <BarChart3 size={18} strokeWidth={activeTab === 'analytics' ? 2.4 : 1.8} />
+              <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'analytics' ? 700 : 500 }}>
+                Analytics
+              </span>
+            </button>
+          )}
 
-          {/* 3. Settings Hub Tab */}
-          <button
-            type="button"
-            className="mobile-nav-btn"
-            onClick={() => onTabChange('settings')}
-            style={{
-              flex: 1,
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: '0.2rem',
-              background: 'none',
-              border: 'none',
-              outline: 'none',
-              WebkitTapHighlightColor: 'transparent',
-              cursor: 'pointer',
-              color: activeTab === 'settings' ? 'var(--theme-accent, #2563eb)' : 'var(--theme-text-muted, #64748b)'
-            }}
-          >
-            <Sliders size={18} strokeWidth={activeTab === 'settings' ? 2.4 : 1.8} />
-            <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'settings' ? 700 : 500 }}>
-              Settings
-            </span>
-          </button>
+          {/* 3. Settings Hub Tab (RBAC-Gated) */}
+          {canView('settings') && (
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => onTabChange('settings')}
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.2rem',
+                background: 'none',
+                border: 'none',
+                outline: 'none',
+                WebkitTapHighlightColor: 'transparent',
+                cursor: 'pointer',
+                color: activeTab === 'settings' ? 'var(--theme-accent, #2563eb)' : 'var(--theme-text-muted, #64748b)'
+              }}
+            >
+              <Sliders size={18} strokeWidth={activeTab === 'settings' ? 2.4 : 1.8} />
+              <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'settings' ? 700 : 500 }}>
+                Settings
+              </span>
+            </button>
+          )}
 
-          {/* 4. Slide-Up More Menu */}
+          {/* 4. Admin Security Tab (Only for Admin RBAC holders) */}
+          {hasAdminAccess && (
+            <button
+              type="button"
+              className="mobile-nav-btn"
+              onClick={() => onTabChange('security')}
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.2rem',
+                background: 'none',
+                border: 'none',
+                outline: 'none',
+                WebkitTapHighlightColor: 'transparent',
+                cursor: 'pointer',
+                color: activeTab === 'security' ? '#7c3aed' : 'var(--theme-text-muted, #64748b)'
+              }}
+            >
+              <Shield size={18} strokeWidth={activeTab === 'security' ? 2.4 : 1.8} />
+              <span style={{ fontSize: '0.6875rem', fontWeight: activeTab === 'security' ? 700 : 500 }}>
+                Security
+              </span>
+            </button>
+          )}
+
+          {/* 5. Slide-Up More Menu */}
           <button
             type="button"
             className="mobile-nav-btn"
@@ -331,7 +368,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
                     YOUR TEAM ({team.length} members)
                   </span>
                 </div>
-                {onOpenTeamModal && (
+                {onOpenTeamModal && canView('settings') && (
                   <button
                     type="button"
                     onClick={() => {

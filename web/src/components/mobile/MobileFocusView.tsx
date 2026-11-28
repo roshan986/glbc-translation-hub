@@ -10,19 +10,28 @@ import {
   ChevronDown,
   ChevronUp,
   Lock,
+  Unlock,
   FileText,
   Sparkles,
   MessageSquare,
   LayoutGrid,
-  Calendar
+  Calendar,
+  Trash2,
+  CheckCheck,
+  ShieldCheck,
+  BookOpen
 } from 'lucide-react';
-import type { VerseItem, TeamMember, ReviewerRole } from '../../types';
+import type { VerseItem, TeamMember, ReviewerRole, CommentItem } from '../../types';
+import { useAuth } from '../../contexts/AuthContext';
 import type { ActiveTab } from '../Sidebar';
 import { parseDrafterComments, trimReadingHtml } from '../../utils/drafterParser';
 import { getKjvVerse } from '../../services/kjvService';
-import { computeVerseApprovals } from '../../utils/approvalEngine';
+import { computeVerseApprovals, isMemberScopedToVerse } from '../../utils/approvalEngine';
+import { matchesCommentDiscipline } from '../../utils/commentSync';
+import { getVerseKey, hasDrafterProposal, isVerseMissingDraft, getStatusBadgeColor } from '../../utils/verseKey';
 import { calculatePacingStats } from '../../utils/pacingEngine';
 import { showToast } from '../../utils/toast';
+import { ApprovalImpactModal, type ApprovalActionType } from '../ApprovalImpactModal';
 
 const formatVerseRefOnly = (ref: string): string => {
   if (!ref) return '';
@@ -30,28 +39,15 @@ const formatVerseRefOnly = (ref: string): string => {
   return match ? match[1] : ref;
 };
 
-const getShortRoleName = (role: string): string => {
-  const r = (role || '').toLowerCase();
-  if (r.includes('tech')) return 'Tech';
-  if (r.includes('style') || r.includes('lang')) return 'Style';
-  if (r.includes('ortho')) return 'Ortho';
-  if (r.includes('theo')) return 'Theo';
-  if (r.includes('comm')) return 'Comm';
-  if (r.includes('final')) return 'Final';
-  if (r.includes('draft')) return 'Draft';
-  return role;
-};
-
-const getRoleEmoji = (role: string): string => {
-  const r = (role || '').toLowerCase();
-  if (r.includes('tech')) return '🏛️';
-  if (r.includes('style') || r.includes('lang')) return '✍️';
-  if (r.includes('ortho')) return '📐';
-  if (r.includes('theo')) return '🕊️';
-  if (r.includes('comm')) return '👥';
-  if (r.includes('final')) return '👑';
-  if (r.includes('draft')) return '📝';
-  return '👤';
+const roleToDrawerDiscipline = (role?: string): 'tech' | 'style' | 'ortho' | 'theo' | 'comm' => {
+  const r = String(role || '').toLowerCase();
+  if (r.includes('tech')) return 'tech';
+  if (r.includes('style') || r.includes('lang')) return 'style';
+  if (r.includes('ortho')) return 'ortho';
+  if (r.includes('theo')) return 'theo';
+  if (r.includes('comm')) return 'comm';
+  // Final Editor and Drafter default to Committee deliberation (not Theological)
+  return 'comm';
 };
 
 interface MobileFocusViewProps {
@@ -67,13 +63,15 @@ interface MobileFocusViewProps {
   onNextVerse: () => void;
   onPrevVerse: () => void;
   onSelectVerseIndex: (idx: number) => void;
-  onApproveVerse: (row: number, role: ReviewerRole) => Promise<void>;
-  onAddComment: (row: number, role: ReviewerRole, comment: string) => Promise<void>;
+  onApproveVerse: (verseKey: string, role: ReviewerRole, comment?: string) => Promise<void>;
+  onAddComment: (verseKey: string, role: ReviewerRole, comment: string) => Promise<void>;
   onOpenWhatsApp: (verse: VerseItem) => void;
   onNavigateTab: (tab: ActiveTab) => void;
-  onApproveConsensus?: (row: number, conclusion: string) => Promise<void>;
-  onSubmitFinal?: (row: number, finalText: string) => Promise<void>;
+  onApproveConsensus?: (verseKey: string, conclusion: string) => Promise<void>;
+  onSubmitFinal?: (verseKey: string, finalText: string) => Promise<void>;
   onSelectUserRole?: (role: string) => void;
+  onDeleteComment?: (verse: VerseItem, comment: CommentItem) => Promise<void>;
+  onUnlockVerse?: (verse: VerseItem) => Promise<void>;
 }
 
 export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
@@ -95,8 +93,12 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
   onNavigateTab,
   onApproveConsensus,
   onSubmitFinal,
-  onSelectUserRole
+  onSelectUserRole: _onSelectUserRole,
+  onDeleteComment,
+  onUnlockVerse
 }) => {
+  const { hasAdminAccess, canEdit } = useAuth();
+  const isFocusEditable = canEdit('focus');
   // Typography State (A- / A+ applied to Proposed Reading)
   const [fontSize, setFontSize] = useState<number>(18);
 
@@ -107,35 +109,59 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
   const [copiedBaseRef, setCopiedBaseRef] = useState<boolean>(false);
   const [copiedKannada, setCopiedKannada] = useState<boolean>(false);
 
-  // Drafter Notes Collapsible State (Expanded by default per user directive)
+  // Drafter Notes Collapsible State
   const [showNotes, setShowNotes] = useState<boolean>(true);
+  const [wrapWordPairs, setWrapWordPairs] = useState<boolean>(false);
 
   // Slide-Up Deliberation Drawer State
   const [showDeliberationDrawer, setShowDeliberationDrawer] = useState<boolean>(false);
-  const [drawerDiscipline, setDrawerDiscipline] = useState<'tech' | 'style' | 'ortho' | 'theo' | 'comm'>('theo');
+  const [drawerDiscipline, setDrawerDiscipline] = useState<'tech' | 'style' | 'ortho' | 'theo' | 'comm'>(() =>
+    roleToDrawerDiscipline(currentUser?.role)
+  );
   const [showDisciplineModal, setShowDisciplineModal] = useState<boolean>(false);
   const [expandVerseSnippet, setExpandVerseSnippet] = useState<boolean>(false);
   const [drawerCommentText, setDrawerCommentText] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Detail Modal for Back-Translation Word Pairs
-  const [inspectingWordPair, setInspectingWordPair] = useState<{ kannada: string; english: string } | null>(null);
+  const [inspectingWordPair, setInspectingWordPair] = useState<{
+    kannada: string;
+    english: string;
+    kannadaHtml?: string;
+    englishHtml?: string;
+  } | null>(null);
 
-  // Pop-up Modal for Role Switching (Mobile)
-  const [showRoleModal, setShowRoleModal] = useState<boolean>(false);
+  // Final Editor State (MVD-04)
+  const [finalReadingText, setFinalReadingText] = useState<string>(verse?.finalReading || verse?.reviews?.final || '');
+  const [checklist, setChecklist] = useState({
+    fidelity: false,
+    register: false,
+    theology: false,
+    ortho: false
+  });
+  const [showPreFlightChecklist, setShowPreFlightChecklist] = useState<boolean>(false);
+  const [isSubmittingFinal, setIsSubmittingFinal] = useState<boolean>(false);
+  const [confirmUnlock, setConfirmUnlock] = useState<boolean>(false);
+  const [isUnlocking, setIsUnlocking] = useState<boolean>(false);
+
+  // Y/N Impact Confirmation Modal State
+  const [showImpactModal, setShowImpactModal] = useState<boolean>(false);
+  const [impactConfig, setImpactConfig] = useState<{
+    actionType: ApprovalActionType;
+    stageTitle: string;
+    roleName: string;
+    commentText?: string;
+    nextVerseRef: string | null;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+
+  useEffect(() => {
+    setFinalReadingText(verse?.finalReading || verse?.reviews?.final || '');
+    setChecklist({ fidelity: false, register: false, theology: false, ortho: false });
+  }, [verse?.verseId, verse?.row, verse?.finalReading, verse?.reviews?.final]);
 
   // Canonical Status Badge Color matching Desktop
-  const statusBadgeColor = useMemo(() => {
-    if (!verse) return 'red';
-    switch (verse.status) {
-      case 'Done': return 'green';
-      case 'Awaiting Review': return 'blue';
-      case 'Under Review': return 'amber';
-      case 'Awaiting Committee': return 'blue';
-      case 'Needs Final': return 'amber';
-      default: return 'red';
-    }
-  }, [verse?.status]);
+  const statusBadgeColor = getStatusBadgeColor(verse?.status);
 
   // Jump to Verse Popover State
   const [showJumpGrid, setShowJumpGrid] = useState<boolean>(false);
@@ -192,30 +218,10 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
     };
   }, [targetDateStr, currentBook, bookTotalCount, bookCompletedCount, allChapterVerses]);
 
-  // Role Switcher Dropdown State
-  const [isRoleMenuOpen, setIsRoleMenuOpen] = useState<boolean>(false);
-  const roleMenuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!isRoleMenuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (roleMenuRef.current && !roleMenuRef.current.contains(e.target as Node)) {
-        setIsRoleMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isRoleMenuOpen]);
-
   // Synchronize drawer discipline when active role changes
   useEffect(() => {
     if (!currentUser?.role) return;
-    const r = currentUser.role.toLowerCase();
-    if (r.includes('tech')) setDrawerDiscipline('tech');
-    else if (r.includes('style') || r.includes('lang')) setDrawerDiscipline('style');
-    else if (r.includes('ortho')) setDrawerDiscipline('ortho');
-    else if (r.includes('theo')) setDrawerDiscipline('theo');
-    else if (r.includes('comm')) setDrawerDiscipline('comm');
+    setDrawerDiscipline(roleToDrawerDiscipline(currentUser.role));
   }, [currentUser?.role]);
 
   // Canonical KJV English verse resolution (instant if oldReading is English, else fetch from kjvService)
@@ -255,8 +261,15 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
   // Approval Engine & Parsed Drafter Notes
   const approvals = useMemo(() => {
     if (!verse) return {} as any;
-    return verse.approvals || computeVerseApprovals(verse.reviews || {}, verse.confirms || {}, team || []);
-  }, [verse?.approvals, verse?.reviews, verse?.confirms, team]);
+    return verse.approvals || computeVerseApprovals(
+      verse.reviews || {},
+      verse.confirms || {},
+      team || [],
+      verse.reviewerApprovals,
+      verse.stageSnapshots,
+      { book: currentBook, chapter: verse.chapter, verseNumber: verse.verseNumber }
+    );
+  }, [verse?.approvals, verse?.reviews, verse?.confirms, verse?.reviewerApprovals, verse?.stageSnapshots, verse?.chapter, verse?.verseNumber, currentBook, team]);
 
   const parsedCmt = useMemo(() => {
     if (!verse) return { wordPairs: [], notes: [], totalNotesCount: 0 };
@@ -271,12 +284,49 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
   }, [currentUser]);
 
   // Overall assignment check for current user
-  const isAssigned = useMemo(() => {
+  const isWithinUserScope = useMemo(() => {
+    if (!currentUser || !verse) return true;
+    return isMemberScopedToVerse(currentUser, {
+      book: currentBook,
+      chapter: verse.chapter,
+      verseNumber: verse.verseNumber
+    });
+  }, [currentUser, currentBook, verse]);
+
+  const isDisciplineInUserRoles = (discKey: string): boolean => {
     if (!currentUser) return false;
     const allUserRoles = [currentUser.role, ...userRoles].filter(Boolean).map((r) => String(r || '').toLowerCase());
-    if (drawerDiscipline === 'comm') return allUserRoles.some((r) => r.includes('comm'));
-    return allUserRoles.some((r) => r.includes(drawerDiscipline));
-  }, [drawerDiscipline, currentUser, userRoles]);
+    if (discKey === 'comm') return allUserRoles.some((r) => r.includes('comm'));
+    return allUserRoles.some((r) => r.includes(discKey));
+  };
+
+  const isAssigned = useMemo(() => {
+    if (!currentUser || !isWithinUserScope) return false;
+    return isDisciplineInUserRoles(drawerDiscipline);
+  }, [drawerDiscipline, currentUser, userRoles, isWithinUserScope]);
+
+  const isUserAssignedToFinalEditor = useMemo(() => {
+    if (!currentUser || !isWithinUserScope) return false;
+    const allUserRoles = [currentUser.role, ...userRoles].filter(Boolean).map((r) => String(r || '').toLowerCase());
+    return allUserRoles.some((r) => r.includes('final'));
+  }, [currentUser, userRoles, isWithinUserScope]);
+
+  const nextFinalPendingVerse = useMemo(() => {
+    const isPendingFinal = (v: VerseItem) => {
+      if (v.isReferenceOnly || v.status === 'Done' || v.confirms?.final) return false;
+      if (currentUser && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber })) {
+        return false;
+      }
+      return hasDrafterProposal(v) && !isVerseMissingDraft(v);
+    };
+    for (let i = currentIndex + 1; i < allChapterVerses.length; i++) {
+      if (isPendingFinal(allChapterVerses[i])) return { verse: allChapterVerses[i], index: i };
+    }
+    for (let i = 0; i < currentIndex; i++) {
+      if (isPendingFinal(allChapterVerses[i])) return { verse: allChapterVerses[i], index: i };
+    }
+    return null;
+  }, [allChapterVerses, currentIndex, currentUser, currentBook]);
 
   // Discipline Meta Configuration for Drawer
   const disciplines = [
@@ -327,23 +377,25 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
     }
   ];
 
+  // Assigned review/committee disciplines for this user and how many are still pending on this verse
+  const myAssignedDisciplines = useMemo(() => {
+    if (!currentUser || !isWithinUserScope) return [];
+    return disciplines.filter((d) => isDisciplineInUserRoles(d.key));
+  }, [currentUser, userRoles, isWithinUserScope, verse?.confirms, approvals]);
+
+  const myPendingDisciplines = useMemo(
+    () => myAssignedDisciplines.filter((d) => !d.confirmed),
+    [myAssignedDisciplines]
+  );
+
   // Total comments count across all disciplines
   const totalCommentsCount = useMemo(() => {
     return (verse?.comments || []).length;
   }, [verse?.comments]);
 
-  // Comments filtered for the active drawer discipline
+  // Comments filtered for the active drawer discipline (structured c.discipline first)
   const drawerComments = useMemo(() => {
-    return (verse?.comments || []).filter((c) => {
-      if (!c) return false;
-      const r = String(c.authorRole || '').toLowerCase();
-      if (drawerDiscipline === 'tech') return r.includes('tech');
-      if (drawerDiscipline === 'style') return r.includes('style') || r.includes('lang');
-      if (drawerDiscipline === 'ortho') return r.includes('ortho');
-      if (drawerDiscipline === 'theo') return r.includes('theo');
-      if (drawerDiscipline === 'comm') return r.includes('comm');
-      return true;
-    });
+    return (verse?.comments || []).filter((c) => matchesCommentDiscipline(c, drawerDiscipline));
   }, [verse?.comments, drawerDiscipline]);
 
   // Handle Copy Base Reference
@@ -371,9 +423,42 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
     }
   };
 
+  const isDraftMissing = isVerseMissingDraft(verse);
+  const isFinalized = Boolean(verse?.confirms?.final || verse?.finalLocked || verse?.status === 'Done');
+  const canEditWorkspace = Boolean(verse && !verse.isReferenceOnly && !isDraftMissing && !isFinalized && isFocusEditable);
+
+  const handleFinalSignOff = () => {
+    if (isSubmittingFinal || isFinalized || !isUserAssignedToFinalEditor || !isFocusEditable || !canEditWorkspace || !onSubmitFinal) return;
+    if (!finalReadingText.trim()) {
+      showToast('warning', 'Please enter or adopt the final canonical Kannada text before sign-off.');
+      return;
+    }
+    setImpactConfig({
+      actionType: 'final',
+      stageTitle: 'Final Publication & Canonical Lock',
+      roleName: 'Final Editor',
+      nextVerseRef: nextFinalPendingVerse ? nextFinalPendingVerse.verse.verse : null,
+      onConfirm: async () => {
+        setIsSubmittingFinal(true);
+        try {
+          await onSubmitFinal(getVerseKey(verse), finalReadingText.trim());
+          showToast('success', `Final Editor sign-off completed for ${verse.verse}!`);
+          if (nextFinalPendingVerse) {
+            onSelectVerseIndex(nextFinalPendingVerse.index);
+          }
+        } catch (err) {
+          showToast('error', `Failed to submit final sign-off: ${String(err)}`);
+        } finally {
+          setIsSubmittingFinal(false);
+        }
+      }
+    });
+    setShowImpactModal(true);
+  };
+
   // Submit comment for active discipline inside drawer
   const handleSendComment = async () => {
-    if (!drawerCommentText.trim() || isSubmitting || !isAssigned) return;
+    if (!drawerCommentText.trim() || isSubmitting || !isAssigned || !canEditWorkspace) return;
     setIsSubmitting(true);
     try {
       const roleMapping: Record<string, ReviewerRole> = {
@@ -383,7 +468,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
         theo: 'Theological Reviewer',
         comm: 'Committee'
       };
-      await onAddComment(verse.row, roleMapping[drawerDiscipline] || 'Technical Reviewer', drawerCommentText.trim());
+      await onAddComment(getVerseKey(verse), roleMapping[drawerDiscipline] || 'Technical Reviewer', drawerCommentText.trim());
       setDrawerCommentText('');
       showToast('success', 'Comment posted to deliberation stream');
     } catch (err) {
@@ -393,28 +478,78 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
     }
   };
 
-  // Confirm review for active discipline
-  const handleConfirmDiscipline = async () => {
-    if (isSubmitting || !isAssigned) return;
-    setIsSubmitting(true);
-    try {
-      const roleMapping: Record<string, ReviewerRole> = {
-        tech: 'Technical Reviewer',
-        style: 'Style & Language Reviewer',
-        ortho: 'Orthographic Reviewer',
-        theo: 'Theological Reviewer'
-      };
-      if (drawerDiscipline === 'comm' && onApproveConsensus) {
-        await onApproveConsensus(verse.row, verse.reviews?.conclusion || verse.proposed);
-      } else {
-        await onApproveVerse(verse.row, roleMapping[drawerDiscipline] || 'Technical Reviewer');
+  // Find next pending verse for a specific discipline or committee
+  const getNextPendingVerseForStage = (stageKey: 'tech' | 'style' | 'ortho' | 'theo' | 'comm') => {
+    const isPendingStage = (v: VerseItem) => {
+      if (v.isReferenceOnly || v.status === 'Done' || v.confirms?.final) return false;
+      if (currentUser && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber })) {
+        return false;
       }
-      showToast('success', `Confirmed ${drawerDiscipline.toUpperCase()} for ${verse.verse}!`);
-    } catch (err) {
-      showToast('error', 'Failed to confirm review: ' + String(err));
-    } finally {
-      setIsSubmitting(false);
+      if (!hasDrafterProposal(v) || isVerseMissingDraft(v)) return false;
+      return !v.confirms?.[stageKey];
+    };
+    for (let i = currentIndex + 1; i < allChapterVerses.length; i++) {
+      if (isPendingStage(allChapterVerses[i])) return { verse: allChapterVerses[i], index: i };
     }
+    for (let i = 0; i < currentIndex; i++) {
+      if (isPendingStage(allChapterVerses[i])) return { verse: allChapterVerses[i], index: i };
+    }
+    return null;
+  };
+
+  // Confirm review for active discipline - Opens Y/N Impact Confirmation Modal
+  const handleConfirmDiscipline = () => {
+    if (isSubmitting || !isAssigned || !canEditWorkspace) return;
+    const roleMapping: Record<string, ReviewerRole> = {
+      tech: 'Technical Reviewer',
+      style: 'Style & Language Reviewer',
+      ortho: 'Orthographic Reviewer',
+      theo: 'Theological Reviewer',
+      comm: 'Committee'
+    };
+    const roleLabelMapping: Record<string, string> = {
+      tech: 'Technical',
+      style: 'Style & Language',
+      ortho: 'Orthographic',
+      theo: 'Theological',
+      comm: 'Committee Consensus'
+    };
+    const isComm = drawerDiscipline === 'comm';
+    const nextPending = getNextPendingVerseForStage(drawerDiscipline);
+    const pendingComment = drawerCommentText.trim();
+
+    setImpactConfig({
+      actionType: isComm ? 'committee' : 'reviewer',
+      stageTitle: isComm ? 'Committee Consensus Verdict' : `${roleLabelMapping[drawerDiscipline] || 'Discipline'} Stage`,
+      roleName: roleMapping[drawerDiscipline] || 'Technical Reviewer',
+      commentText: pendingComment || undefined,
+      nextVerseRef: nextPending ? nextPending.verse.verse : null,
+      onConfirm: async () => {
+        setIsSubmitting(true);
+        try {
+          if (isComm && onApproveConsensus) {
+            await onApproveConsensus(getVerseKey(verse), pendingComment);
+          } else {
+            await onApproveVerse(
+              getVerseKey(verse),
+              roleMapping[drawerDiscipline] || 'Technical Reviewer',
+              pendingComment || undefined
+            );
+          }
+          setDrawerCommentText('');
+          showToast('success', `Confirmed ${drawerDiscipline.toUpperCase()} for ${verse.verse}!`);
+          if (nextPending) {
+            setShowDeliberationDrawer(false);
+            onSelectVerseIndex(nextPending.index);
+          }
+        } catch (err) {
+          showToast('error', 'Failed to confirm review: ' + String(err));
+        } finally {
+          setIsSubmitting(false);
+        }
+      }
+    });
+    setShowImpactModal(true);
   };
 
   if (!verse) {
@@ -426,188 +561,14 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.625rem', paddingBottom: '5rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.625rem', paddingBottom: '8.5rem' }}>
 
-      {/* ── 0. Reviewer Role Ribbon (Between Topbar and Verse Card) ── */}
+      {/* ── 1. Verse Navigation Card, Target Date & Jump to Verse ── */}
       <div
         style={{
           display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0.4rem 0.65rem',
-          backgroundColor: 'var(--theme-card-bg, #0f172a)',
-          border: '1px solid var(--theme-border, #1e293b)',
-          borderRadius: '0.5rem',
-          boxShadow: '0 1px 3px rgba(0, 0, 0, 0.1)',
-          position: 'relative'
-        }}
-      >
-        {/* Left: Role Indicator & Switcher ("Role Mode:") */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0 }}>
-          <span
-            style={{
-              fontSize: '0.625rem',
-              fontWeight: 800,
-              color: 'var(--theme-text-muted)',
-              letterSpacing: '0.05em',
-              textTransform: 'uppercase',
-              whiteSpace: 'nowrap'
-            }}
-          >
-            Role Mode:
-          </span>
-
-          {userRoles.length > 1 ? (
-            /* Multi-role button opening role switch pop-up modal */
-            <button
-              type="button"
-              onClick={() => setShowRoleModal(true)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.35rem',
-                padding: '0.22rem 0.55rem',
-                borderRadius: '0.375rem',
-                backgroundColor: 'var(--theme-box-bg, #142037)',
-                border: '1px solid var(--theme-border, #1e293b)',
-                color: 'var(--theme-text)',
-                fontSize: '0.75rem',
-                fontWeight: 700,
-                cursor: 'pointer',
-                transition: 'all 0.12s ease'
-              }}
-              title="Tap to switch between your assigned roles"
-            >
-              <span>{getRoleEmoji(currentUser?.role || 'Reviewer')}</span>
-              <span>{currentUser?.role || 'Reviewer'}</span>
-              <ChevronDown size={12} style={{ color: 'var(--theme-accent, #60a5fa)', opacity: 0.8 }} />
-            </button>
-          ) : (
-            /* Single role static badge matching desktop exactly */
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.3rem',
-                padding: '0.22rem 0.55rem',
-                borderRadius: '0.375rem',
-                backgroundColor: 'var(--theme-box-bg, #142037)',
-                border: '1px solid var(--theme-border, #1e293b)',
-                color: 'var(--theme-text)',
-                fontSize: '0.75rem',
-                fontWeight: 700
-              }}
-            >
-              <span>{getRoleEmoji(currentUser?.role || 'Reviewer')}</span>
-              <span>{currentUser?.role || 'Reviewer'}</span>
-            </span>
-          )}
-        </div>
-
-        {/* Right: Target Date Capsule & Popover */}
-        <div ref={targetPopoverRef} style={{ position: 'relative' }}>
-          <button
-            type="button"
-            onClick={() => setShowTargetPopover((v) => !v)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '0.25rem',
-              padding: '0.2rem 0.45rem',
-              borderRadius: '0.375rem',
-              backgroundColor: 'var(--theme-box-bg, #142037)',
-              border: '1px solid var(--theme-border, #1e293b)',
-              color: 'var(--theme-text-muted)',
-              fontSize: '0.6875rem',
-              fontWeight: 600,
-              cursor: 'pointer'
-            }}
-            title="Target completion date and pacing"
-          >
-            <Calendar size={12} />
-            <span style={{ whiteSpace: 'nowrap' }}>
-              {!countdownStats.hasTargetDate
-                ? 'No Target'
-                : countdownStats.isComplete
-                ? '100% Done'
-                : countdownStats.isPast
-                ? `${countdownStats.daysOverdue}d overdue`
-                : `${countdownStats.daysRemaining}d left`}
-            </span>
-            <ChevronDown size={10} style={{ opacity: 0.6 }} />
-          </button>
-
-          {/* Target Date Pacing Popover */}
-          {showTargetPopover && (
-            <div
-              style={{
-                position: 'absolute',
-                top: 'calc(100% + 4px)',
-                right: 0,
-                background: 'var(--theme-card-bg, #0f172a)',
-                border: '1px solid var(--theme-border, #1e293b)',
-                borderRadius: '0.625rem',
-                boxShadow: '0 12px 28px -5px rgba(0, 0, 0, 0.45)',
-                padding: '0.85rem',
-                zIndex: 60,
-                width: '18rem',
-                maxWidth: 'calc(100vw - 2rem)'
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
-                <span style={{ fontSize: '0.6875rem', fontWeight: 800, color: 'var(--theme-text-muted)', letterSpacing: '0.05em' }}>
-                  📅 TARGET COMPLETION PACE
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowTargetPopover(false)}
-                  style={{ background: 'none', border: 'none', color: 'var(--theme-text-muted)', cursor: 'pointer', padding: '0.15rem' }}
-                >
-                  <X size={14} />
-                </button>
-              </div>
-
-              {!countdownStats.hasTargetDate ? (
-                <div>
-                  <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.25rem' }}>
-                    No Target Date Set for {currentBook}
-                  </div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--theme-text-muted)', lineHeight: 1.4, marginBottom: '0.6rem' }}>
-                    A target completion date has not been configured. Coordinators can set a target date in Settings to activate the real-time countdown.
-                  </div>
-                </div>
-              ) : (
-                <div style={{ marginBottom: '0.6rem' }}>
-                  <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.25rem' }}>
-                    {currentBook} Target: {countdownStats.targetDateStr}
-                  </div>
-                  <div style={{ fontSize: '0.75rem', color: countdownStats.isPast ? '#ef4444' : '#10b981', fontWeight: 600 }}>
-                    {countdownStats.isComplete
-                      ? 'Target Achieved! 100% Complete'
-                      : countdownStats.isPast
-                      ? `Overdue by ${countdownStats.daysOverdue} days`
-                      : `${countdownStats.daysRemaining} days remaining (${countdownStats.dailyVelocityRequired} verses/day required)`}
-                  </div>
-                </div>
-              )}
-
-              <div style={{ borderTop: '1px solid var(--theme-border, #1e293b)', paddingTop: '0.5rem', display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}>
-                <span style={{ color: 'var(--theme-text-muted)' }}>Progress:</span>
-                <span style={{ fontWeight: 700, color: 'var(--theme-text)' }}>
-                  {countdownStats.completed} / {countdownStats.total} ({countdownStats.progressPercent}%)
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* ── 1. Verse Navigation Card & Jump to Verse ── */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
+          flexDirection: 'column',
+          gap: '0.4rem',
           padding: '0.45rem 0.65rem',
           backgroundColor: 'var(--theme-card-bg, #0f172a)',
           border: '1px solid var(--theme-border, #1e293b)',
@@ -616,8 +577,8 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
           position: 'relative'
         }}
       >
-        {/* Left: Verse Navigation (Only Verse Ref e.g. 1:1) & Canonical Status Badge */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0 }}>
+        {/* Row 1: Verse Navigation (Left) & Canonical Status Badge (Right) */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.15rem' }}>
             <button
               type="button"
@@ -679,30 +640,136 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
           </span>
         </div>
 
-        {/* Right: [ ⊞ Verse ⌵ ] Button */}
-        <button
-          type="button"
-          className="btn-verse-jump"
-          onClick={() => setShowJumpGrid(true)}
+        {/* Row 2: Target Date Capsule (Left) + [ ⊞ Verse ⌵ ] Button (Right) */}
+        <div
           style={{
-            display: 'inline-flex',
+            display: 'flex',
             alignItems: 'center',
-            gap: '0.3rem',
-            padding: '0.22rem 0.5rem',
-            borderRadius: '0.375rem',
-            backgroundColor: 'var(--theme-box-bg, #142037)',
-            border: '1px solid var(--theme-border, #1e293b)',
-            color: 'var(--theme-text)',
-            fontSize: '0.6875rem',
-            fontWeight: 700,
-            cursor: 'pointer'
+            justifyContent: 'space-between',
+            gap: '0.5rem',
+            paddingTop: '0.35rem',
+            borderTop: '1px solid rgba(148, 163, 184, 0.14)'
           }}
-          title="Select verse in chapter"
         >
-          <LayoutGrid size={13} style={{ color: 'var(--theme-accent, #60a5fa)' }} />
-          <span>Verse</span>
-          <ChevronDown size={11} style={{ opacity: 0.7 }} />
-        </button>
+          <div ref={targetPopoverRef} style={{ position: 'relative' }}>
+            <button
+              type="button"
+              onClick={() => setShowTargetPopover((v) => !v)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.25rem',
+                padding: '0.22rem 0.45rem',
+                borderRadius: '0.375rem',
+                backgroundColor: 'var(--theme-box-bg, #142037)',
+                border: '1px solid var(--theme-border, #1e293b)',
+                color: 'var(--theme-text-muted)',
+                fontSize: '0.6875rem',
+                fontWeight: 600,
+                cursor: 'pointer'
+              }}
+              title="Target completion date and pacing"
+            >
+              <Calendar size={12} />
+              <span style={{ whiteSpace: 'nowrap' }}>
+                {!countdownStats.hasTargetDate
+                  ? 'No Target'
+                  : countdownStats.isComplete
+                  ? '100% Done'
+                  : countdownStats.isPast
+                  ? `${countdownStats.daysOverdue}d overdue`
+                  : `${countdownStats.daysRemaining}d left`}
+              </span>
+              <ChevronDown size={10} style={{ opacity: 0.6 }} />
+            </button>
+
+            {showTargetPopover && (
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 4px)',
+                  left: 0,
+                  background: 'var(--theme-card-bg, #0f172a)',
+                  border: '1px solid var(--theme-border, #1e293b)',
+                  borderRadius: '0.625rem',
+                  boxShadow: '0 12px 28px -5px rgba(0, 0, 0, 0.45)',
+                  padding: '0.85rem',
+                  zIndex: 60,
+                  width: '18rem',
+                  maxWidth: 'calc(100vw - 2rem)'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+                  <span style={{ fontSize: '0.6875rem', fontWeight: 800, color: 'var(--theme-text-muted)', letterSpacing: '0.05em' }}>
+                    📅 TARGET COMPLETION PACE
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowTargetPopover(false)}
+                    style={{ background: 'none', border: 'none', color: 'var(--theme-text-muted)', cursor: 'pointer', padding: '0.15rem' }}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+
+                {!countdownStats.hasTargetDate ? (
+                  <div>
+                    <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.25rem' }}>
+                      No Target Date Set for {currentBook}
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--theme-text-muted)', lineHeight: 1.4, marginBottom: '0.6rem' }}>
+                      A target completion date has not been configured. Coordinators can set a target date in Settings to activate the real-time countdown.
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ marginBottom: '0.6rem' }}>
+                    <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.25rem' }}>
+                      {currentBook} Target: {countdownStats.targetDateStr}
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: countdownStats.isPast ? '#ef4444' : '#10b981', fontWeight: 600 }}>
+                      {countdownStats.isComplete
+                        ? 'Target Achieved! 100% Complete'
+                        : countdownStats.isPast
+                        ? `Overdue by ${countdownStats.daysOverdue} days`
+                        : `${countdownStats.daysRemaining} days remaining (${countdownStats.dailyVelocityRequired} verses/day required)`}
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ borderTop: '1px solid var(--theme-border, #1e293b)', paddingTop: '0.5rem', display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}>
+                  <span style={{ color: 'var(--theme-text-muted)' }}>Progress:</span>
+                  <span style={{ fontWeight: 700, color: 'var(--theme-text)' }}>
+                    {countdownStats.completed} / {countdownStats.total} ({countdownStats.progressPercent}%)
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="btn-verse-jump"
+            onClick={() => setShowJumpGrid(true)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.3rem',
+              padding: '0.22rem 0.5rem',
+              borderRadius: '0.375rem',
+              backgroundColor: 'var(--theme-box-bg, #142037)',
+              border: '1px solid var(--theme-border, #1e293b)',
+              color: 'var(--theme-text)',
+              fontSize: '0.6875rem',
+              fontWeight: 700,
+              cursor: 'pointer'
+            }}
+            title="Select verse in chapter"
+          >
+            <LayoutGrid size={13} style={{ color: 'var(--theme-accent, #60a5fa)' }} />
+            <span>Verse</span>
+            <ChevronDown size={11} style={{ opacity: 0.7 }} />
+          </button>
+        </div>
       </div>
 
       {/* ── Pop-up Modal for Verse Navigation (Centered Dialog with Backdrop) ── */}
@@ -811,13 +878,14 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                 {allChapterVerses.map((v, idx) => {
                   const isCurrent = idx === currentIndex;
                   const isDone = v.status === 'Done';
+                  const isMissingSlot = isVerseMissingDraft(v);
                   const isUnderReview =
                     v.status === 'Under Review' ||
                     v.status === 'Awaiting Review' ||
                     v.status === 'Awaiting Committee';
                   return (
                     <button
-                      key={v.row}
+                      key={getVerseKey(v)}
                       type="button"
                       onClick={() => {
                         onSelectVerseIndex(idx);
@@ -833,11 +901,15 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                         fontWeight: isCurrent ? 800 : 600,
                         border: isCurrent
                           ? '2px solid #2563eb'
+                          : isMissingSlot
+                          ? '1px dashed rgba(245, 158, 11, 0.65)'
                           : '1px solid var(--theme-border, #1e293b)',
                         backgroundColor: isCurrent
                           ? '#2563eb'
                           : isDone
                           ? 'rgba(16, 185, 129, 0.15)'
+                          : isMissingSlot
+                          ? 'rgba(245, 158, 11, 0.12)'
                           : isUnderReview
                           ? 'rgba(2, 132, 199, 0.15)'
                           : 'var(--theme-box-bg, #142037)',
@@ -845,15 +917,21 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                           ? '#ffffff'
                           : isDone
                           ? '#10b981'
+                          : isMissingSlot
+                          ? '#f59e0b'
                           : isUnderReview
                           ? '#38bdf8'
                           : 'var(--theme-text)',
                         cursor: 'pointer',
                         transition: 'all 0.12s ease'
                       }}
-                      title={`Verse ${idx + 1} (${v.status})`}
+                      title={
+                        isMissingSlot
+                          ? `${v.verse} — Not yet uploaded by Drafter`
+                          : `${v.verse} (${v.status})`
+                      }
                     >
-                      {idx + 1}
+                      {v.verseNumber}
                     </button>
                   );
                 })}
@@ -863,149 +941,21 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
         </div>
       )}
 
-      {/* ── Pop-up Modal for Switching User Role (Mobile) ── */}
-      {showRoleModal && (
+      {/* ── Pending Drafter Upload Notice (canonical slot without draft) ── */}
+      {!verse.isReferenceOnly && isDraftMissing && (
         <div
           style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 9999,
-            backgroundColor: 'rgba(0, 0, 0, 0.65)',
-            backdropFilter: 'blur(4px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '1rem',
-            animation: 'fadeIn 0.15s ease'
+            background: 'rgba(245, 158, 11, 0.1)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            borderRadius: '0.625rem',
+            padding: '0.65rem 0.875rem',
+            fontSize: '0.75rem',
+            lineHeight: 1.45,
+            color: 'var(--theme-text)'
           }}
-          onClick={() => setShowRoleModal(false)}
         >
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '320px',
-              backgroundColor: 'var(--theme-card-bg, #0f172a)',
-              border: '1px solid var(--theme-border, #1e293b)',
-              borderRadius: '1rem',
-              boxShadow: '0 20px 40px -10px rgba(0, 0, 0, 0.5)',
-              display: 'flex',
-              flexDirection: 'column',
-              overflow: 'hidden',
-              animation: 'fadeInScale 0.18s cubic-bezier(0.16, 1, 0.3, 1)'
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Header */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '0.75rem 1rem',
-                borderBottom: '1px solid var(--theme-border, #1e293b)',
-                backgroundColor: 'var(--theme-box-bg, #142037)'
-              }}
-            >
-              <div>
-                <span
-                  style={{
-                    fontSize: '0.8125rem',
-                    fontWeight: 800,
-                    color: 'var(--theme-text)',
-                    letterSpacing: '0.04em',
-                    textTransform: 'uppercase'
-                  }}
-                >
-                  Switch Role Mode
-                </span>
-                <span
-                  style={{
-                    display: 'block',
-                    fontSize: '0.6875rem',
-                    color: 'var(--theme-text-muted)',
-                    marginTop: '2px'
-                  }}
-                >
-                  Assigned roles for {currentUser?.name || 'your profile'}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowRoleModal(false)}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: 'var(--theme-text-muted)',
-                  cursor: 'pointer',
-                  padding: '0.35rem',
-                  borderRadius: '0.375rem',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-                aria-label="Close role switcher"
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            {/* Roles List */}
-            <div style={{ padding: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-              {userRoles.map((roleName) => {
-                const isActive = (currentUser?.role || '').toLowerCase() === roleName.toLowerCase();
-                return (
-                  <button
-                    key={roleName}
-                    type="button"
-                    onClick={() => {
-                      if (onSelectUserRole) onSelectUserRole(roleName);
-                      setShowRoleModal(false);
-                      showToast('success', `Switched to ${roleName} mode`);
-                    }}
-                    style={{
-                      width: '100%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '0.7rem 0.85rem',
-                      borderRadius: '0.5rem',
-                      border: isActive
-                        ? '1.5px solid #2563eb'
-                        : '1px solid var(--theme-border, #1e293b)',
-                      backgroundColor: isActive
-                        ? 'rgba(37, 99, 235, 0.15)'
-                        : 'var(--theme-box-bg, #142037)',
-                      color: isActive ? '#60a5fa' : 'var(--theme-text)',
-                      fontSize: '0.8125rem',
-                      fontWeight: isActive ? 800 : 600,
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                      transition: 'all 0.12s ease'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <span style={{ fontSize: '1.1rem' }}>{getRoleEmoji(roleName)}</span>
-                      <span>{roleName}</span>
-                    </div>
-                    {isActive && (
-                      <span
-                        style={{
-                          fontSize: '0.6875rem',
-                          fontWeight: 700,
-                          padding: '0.15rem 0.45rem',
-                          borderRadius: '9999px',
-                          backgroundColor: '#2563eb',
-                          color: '#ffffff'
-                        }}
-                      >
-                        Active ✓
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          <strong style={{ color: '#f59e0b' }}>Pending Drafter Upload ({verse.verse}):</strong>{' '}
+          Not yet uploaded by drafter. Canonical KJV text stays aligned to this verse slot while review actions remain locked.
         </div>
       )}
 
@@ -1109,10 +1059,27 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
           boxShadow: '0 1px 3px rgba(0, 0, 0, 0.08)'
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.45rem' }}>
-          <span style={{ fontSize: '0.6875rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.04em', color: '#10b981' }}>
-            📖 Drafter Proposed Reading (Kannada)
-          </span>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.45rem', gap: '0.4rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.6875rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.04em', color: '#10b981' }}>
+              📖 Drafter Proposed Reading (Kannada)
+            </span>
+            {verse.drafterName && (
+              <span
+                style={{
+                  fontSize: '0.625rem',
+                  fontWeight: 600,
+                  padding: '0.08rem 0.4rem',
+                  borderRadius: '9999px',
+                  backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                  color: '#10b981',
+                  border: '1px solid rgba(16, 185, 129, 0.28)'
+                }}
+              >
+                by {verse.drafterName}
+              </span>
+            )}
+          </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
             {/* Font Zoomers: clean desktop-style A⁻ / A⁺ without numeric label */}
@@ -1218,7 +1185,13 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
               wordBreak: 'break-word'
             }}
           >
-            {verse.proposed || <em style={{ color: 'var(--theme-text-muted)' }}>No proposed reading drafted yet.</em>}
+            {verse.proposed || (
+              <em style={{ color: 'var(--theme-text-muted)' }}>
+                {isDraftMissing
+                  ? `Not yet uploaded by drafter for ${verse.verse}.`
+                  : 'No proposed reading drafted yet.'}
+              </em>
+            )}
           </p>
         )}
       </div>
@@ -1300,80 +1273,209 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
         </button>
 
         {showNotes && (
-          <div style={{ padding: '0.75rem 0.875rem', display: 'flex', flexDirection: 'column', gap: '0.625rem' }}>
-            {/* Word-Pairs Horizontal Snap Track with Preserved Drafter Colors */}
+          <div style={{ padding: '0.75rem 0.875rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+            {/* Word-Pairs Horizontal Snap Track or Wrap Grid with Preserved Drafter Colors */}
             {(parsedCmt?.wordPairs || []).length > 0 ? (
               <div>
-                <small style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)', display: 'block', marginBottom: '0.35rem' }}>
-                  Swipe horizontally to inspect aligned Kannada-English pairs (tap for detail):
-                </small>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', marginBottom: '0.4rem' }}>
+                  <small style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
+                    {wrapWordPairs
+                      ? 'Aligned Kannada–English pairs (tap any card):'
+                      : 'Swipe pairs or tap to inspect in full:'}
+                  </small>
+                  <button
+                    type="button"
+                    onClick={() => setWrapWordPairs((v) => !v)}
+                    style={{
+                      padding: '0.15rem 0.45rem',
+                      borderRadius: '0.375rem',
+                      border: '1px solid var(--theme-border, #334155)',
+                      backgroundColor: wrapWordPairs ? 'rgba(56, 189, 248, 0.14)' : 'var(--theme-box-bg, #142037)',
+                      color: wrapWordPairs ? '#38bdf8' : 'var(--theme-text-muted)',
+                      fontSize: '0.625rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0
+                    }}
+                  >
+                    {wrapWordPairs ? 'Swipe View' : `View All (${parsedCmt.wordPairs.length})`}
+                  </button>
+                </div>
                 <div
-                  style={{
-                    display: 'flex',
-                    overflowX: 'auto',
-                    scrollSnapType: 'x mandatory',
-                    gap: '0.5rem',
-                    paddingBottom: '0.35rem',
-                    WebkitOverflowScrolling: 'touch'
-                  }}
+                  style={
+                    wrapWordPairs
+                      ? {
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: '0.45rem'
+                        }
+                      : {
+                          display: 'flex',
+                          overflowX: 'auto',
+                          scrollSnapType: 'x mandatory',
+                          gap: '0.5rem',
+                          paddingBottom: '0.35rem',
+                          WebkitOverflowScrolling: 'touch'
+                        }
+                  }
                 >
                   {(parsedCmt?.wordPairs || []).map((pair, idx) => (
                     <div
                       key={idx}
-                      onClick={() => setInspectingWordPair({ kannada: pair.kannada, english: pair.english })}
+                      onClick={() =>
+                        setInspectingWordPair({
+                          kannada: pair.kannada,
+                          english: pair.english,
+                          kannadaHtml: pair.kannadaHtml,
+                          englishHtml: pair.englishHtml
+                        })
+                      }
                       role="button"
                       tabIndex={0}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') setInspectingWordPair({ kannada: pair.kannada, english: pair.english });
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          setInspectingWordPair({
+                            kannada: pair.kannada,
+                            english: pair.english,
+                            kannadaHtml: pair.kannadaHtml,
+                            englishHtml: pair.englishHtml
+                          });
+                        }
                       }}
                       style={{
-                        flex: '0 0 145px',
+                        flex: wrapWordPairs ? '1 1 135px' : '0 0 auto',
+                        minWidth: '135px',
+                        maxWidth: wrapWordPairs ? '100%' : '235px',
                         scrollSnapAlign: 'start',
                         padding: '0.5rem 0.65rem',
                         backgroundColor: 'var(--theme-box-bg, #142037)',
                         border: '1px solid var(--theme-border, #1e293b)',
                         borderRadius: '0.5rem',
-                        cursor: 'pointer'
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.2rem'
                       }}
                     >
-                      {/* Preserve Drafter HTML Colors */}
+                      {/* Preserve Drafter HTML Colors without cutting off words */}
                       {pair.kannadaHtml ? (
                         <div
                           lang="kn"
                           className="word-pair-kannada"
-                          style={{ fontFamily: 'Noto Sans Kannada', fontSize: '0.875rem', fontWeight: 700, marginBottom: '0.2rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                          style={{
+                            fontFamily: 'Noto Sans Kannada, var(--font-kannada, sans-serif)',
+                            fontSize: '0.9375rem',
+                            fontWeight: 700,
+                            lineHeight: 1.45,
+                            whiteSpace: 'normal',
+                            wordBreak: 'break-word'
+                          }}
                           dangerouslySetInnerHTML={{ __html: pair.kannadaHtml }}
                         />
                       ) : (
-                        <div style={{ fontFamily: 'Noto Sans Kannada', fontSize: '0.875rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.2rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <div
+                          lang="kn"
+                          style={{
+                            fontFamily: 'Noto Sans Kannada, var(--font-kannada, sans-serif)',
+                            fontSize: '0.9375rem',
+                            fontWeight: 700,
+                            color: 'var(--theme-text)',
+                            lineHeight: 1.45,
+                            whiteSpace: 'normal',
+                            wordBreak: 'break-word'
+                          }}
+                        >
                           {pair.kannada}
                         </div>
                       )}
-                      <div style={{ fontSize: '0.75rem', color: 'var(--theme-text-muted)', fontStyle: 'italic', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {pair.english}
-                      </div>
+                      {pair.englishHtml ? (
+                        <div
+                          style={{
+                            fontSize: '0.75rem',
+                            color: 'var(--theme-text-muted)',
+                            fontStyle: 'italic',
+                            lineHeight: 1.35,
+                            whiteSpace: 'normal',
+                            wordBreak: 'break-word'
+                          }}
+                          dangerouslySetInnerHTML={{ __html: pair.englishHtml }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            fontSize: '0.75rem',
+                            color: 'var(--theme-text-muted)',
+                            fontStyle: 'italic',
+                            lineHeight: 1.35,
+                            whiteSpace: 'normal',
+                            wordBreak: 'break-word'
+                          }}
+                        >
+                          {pair.english}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
               </div>
             ) : null}
 
-            {/* Categorized Investigation Notes with HTML styling */}
+            {/* Categorized Investigation Notes with Desktop-parity type accents & readable Kannada line-height */}
             {(parsedCmt?.notes || []).length > 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
-                {(parsedCmt?.notes || []).map((note, idx) => (
-                  <div key={idx} style={{ padding: '0.45rem 0.65rem', background: 'var(--theme-box-bg, #142037)', borderRadius: '0.375rem', fontSize: '0.8125rem', color: 'var(--theme-text)', lineHeight: 1.45, border: '1px solid var(--theme-border, #1e293b)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', marginBottom: '0.2rem' }}>
-                      <Sparkles size={11} color="#a855f7" />
-                      <strong style={{ fontSize: '0.6875rem', color: '#c084fc', textTransform: 'uppercase' }}>{note.title}</strong>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                {(parsedCmt?.notes || []).map((note, idx) => {
+                  const accentColor =
+                    note.type === 'variant' ? '#f59e0b' : note.type === 'grammar' ? '#3b82f6' : '#6366f1';
+                  const pillBg =
+                    note.type === 'variant'
+                      ? 'rgba(245, 158, 11, 0.16)'
+                      : note.type === 'grammar'
+                      ? 'rgba(59, 130, 246, 0.16)'
+                      : 'rgba(99, 102, 241, 0.16)';
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '0.55rem 0.75rem',
+                        background: 'var(--theme-box-bg, #142037)',
+                        borderRadius: '0.45rem',
+                        fontSize: '0.8125rem',
+                        color: 'var(--theme-text)',
+                        lineHeight: 1.6,
+                        border: '1px solid var(--theme-border, #1e293b)',
+                        borderLeft: `3px solid ${accentColor}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.3rem'
+                      }}
+                    >
+                      <span
+                        style={{
+                          alignSelf: 'flex-start',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.25rem',
+                          padding: '0.1rem 0.45rem',
+                          borderRadius: '0.25rem',
+                          backgroundColor: pillBg,
+                          color: accentColor,
+                          fontSize: '0.6875rem',
+                          fontWeight: 700,
+                          textTransform: 'uppercase'
+                        }}
+                      >
+                        <Sparkles size={11} />
+                        <span>{note.title}</span>
+                      </span>
+                      {note.html ? (
+                        <div style={{ wordBreak: 'break-word' }} dangerouslySetInnerHTML={{ __html: note.html }} />
+                      ) : (
+                        <div style={{ wordBreak: 'break-word' }}>{note.text}</div>
+                      )}
                     </div>
-                    {note.html ? (
-                      <span dangerouslySetInnerHTML={{ __html: note.html }} />
-                    ) : (
-                      <span>{note.text}</span>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : null}
 
@@ -1381,7 +1483,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
             {(!parsedCmt?.wordPairs || parsedCmt.wordPairs.length === 0) && (!parsedCmt?.notes || parsedCmt.notes.length === 0) && (
               <div style={{ fontSize: '0.8125rem', color: 'var(--theme-text-muted)', fontStyle: 'italic', lineHeight: 1.5 }}>
                 {verse.drafterCmtHtml ? (
-                  <div dangerouslySetInnerHTML={{ __html: verse.drafterCmtHtml }} />
+                  <div dangerouslySetInnerHTML={{ __html: trimReadingHtml(verse.drafterCmtHtml) }} />
                 ) : (
                   verse.drafterCmt || 'No investigation notes recorded for this verse.'
                 )}
@@ -1390,6 +1492,335 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* ── 4B. Dedicated Mobile Final Editor Sign-Off Card (MVD-04) ── */}
+      {(isUserAssignedToFinalEditor || verse.status === 'Needs Final' || isFinalized || Boolean(verse.finalReading)) && (
+        <div
+          style={{
+            background: 'var(--theme-card-bg, #0f172a)',
+            borderRadius: '0.625rem',
+            border: isFinalized ? '1px solid #10b981' : '1px solid #be123c',
+            boxShadow: '0 1px 3px rgba(0, 0, 0, 0.08)',
+            padding: '0.875rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.65rem'
+          }}
+        >
+          {/* Card Header */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <div
+                style={{
+                  width: '28px',
+                  height: '28px',
+                  borderRadius: '0.375rem',
+                  backgroundColor: isFinalized ? 'rgba(16, 185, 129, 0.15)' : 'rgba(190, 18, 60, 0.15)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0
+                }}
+              >
+                <CheckCheck size={16} color={isFinalized ? '#10b981' : '#be123c'} />
+              </div>
+              <div>
+                <div style={{ fontSize: '0.8125rem', fontWeight: 800, color: 'var(--theme-text)' }}>
+                  Final Editor Sign-Off
+                </div>
+                <div style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
+                  Official canonical reading · {verse.verse}
+                </div>
+              </div>
+            </div>
+
+            <span
+              style={{
+                fontSize: '0.6875rem',
+                fontWeight: 700,
+                padding: '0.15rem 0.5rem',
+                borderRadius: '9999px',
+                backgroundColor: isFinalized ? 'rgba(16, 185, 129, 0.15)' : 'rgba(190, 18, 60, 0.15)',
+                color: isFinalized ? '#10b981' : '#f43f5e'
+              }}
+            >
+              {isFinalized ? '✓ Final Signed Off' : '⏳ Awaiting Sign-Off'}
+            </span>
+          </div>
+
+          {isUserAssignedToFinalEditor && canEditWorkspace && isFocusEditable && !isFinalized ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+              {/* Collapsible Pre-Flight Guidelines */}
+              <div
+                style={{
+                  backgroundColor: 'var(--theme-box-bg, #142037)',
+                  border: '1px solid var(--theme-border, #1e293b)',
+                  borderRadius: '0.5rem',
+                  overflow: 'hidden'
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setShowPreFlightChecklist((v) => !v)}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '0.45rem 0.65rem',
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--theme-text)',
+                    cursor: 'pointer',
+                    fontSize: '0.75rem',
+                    fontWeight: 700
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                    <ShieldCheck size={14} color="#10b981" />
+                    <span>Editorial Pre-Flight Guidelines</span>
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
+                    <span>{Object.values(checklist).filter(Boolean).length}/4</span>
+                    {showPreFlightChecklist ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </span>
+                </button>
+                {showPreFlightChecklist && (
+                  <div style={{ padding: '0 0.65rem 0.55rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', borderTop: '1px solid var(--theme-border, #1e293b)', paddingTop: '0.45rem' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.75rem', color: 'var(--theme-text)' }}>
+                      <input type="checkbox" checked={checklist.fidelity} onChange={(e) => setChecklist({ ...checklist, fidelity: e.target.checked })} />
+                      <span>KJV 1611 Fidelity Verified</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.75rem', color: 'var(--theme-text)' }}>
+                      <input type="checkbox" checked={checklist.register} onChange={(e) => setChecklist({ ...checklist, register: e.target.checked })} />
+                      <span>Kannada Register &amp; Syntax Checked</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.75rem', color: 'var(--theme-text)' }}>
+                      <input type="checkbox" checked={checklist.theology} onChange={(e) => setChecklist({ ...checklist, theology: e.target.checked })} />
+                      <span>Theological Terminology Aligned</span>
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.75rem', color: 'var(--theme-text)' }}>
+                      <input type="checkbox" checked={checklist.ortho} onChange={(e) => setChecklist({ ...checklist, ortho: e.target.checked })} />
+                      <span>Standard Orthography &amp; Punctuation</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Adopt Drafter Proposed Text Button */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)', fontWeight: 600 }}>
+                  Canonical Kannada Text
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFinalReadingText(verse.proposed || '');
+                    showToast('info', 'Adopted Drafter Proposed Reading');
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.25rem',
+                    padding: '0.25rem 0.55rem',
+                    borderRadius: '0.375rem',
+                    backgroundColor: 'rgba(2, 132, 199, 0.14)',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    color: '#38bdf8',
+                    fontSize: '0.6875rem',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Copy size={12} />
+                  <span>Adopt Drafter Reading</span>
+                </button>
+              </div>
+
+              {/* Final Kannada Reading Textarea */}
+              <textarea
+                value={finalReadingText}
+                onChange={(e) => setFinalReadingText(e.target.value)}
+                placeholder="Enter final canonical Kannada text or tap 'Adopt Drafter Reading' above…"
+                rows={3}
+                lang="kn"
+                style={{
+                  width: '100%',
+                  padding: '0.6rem 0.75rem',
+                  fontSize: `${fontSize}px`,
+                  fontFamily: 'Noto Sans Kannada, var(--font-kannada, sans-serif)',
+                  lineHeight: 1.65,
+                  border: '1px solid var(--theme-border, #334155)',
+                  borderRadius: '0.5rem',
+                  backgroundColor: 'var(--theme-input-bg, #0b1220)',
+                  color: 'var(--theme-text)',
+                  resize: 'vertical',
+                  boxSizing: 'border-box'
+                }}
+              />
+
+              {/* Final Sign-Off & Lock Action */}
+              <button
+                type="button"
+                onClick={handleFinalSignOff}
+                disabled={isSubmittingFinal || !finalReadingText.trim()}
+                style={{
+                  width: '100%',
+                  padding: '0.65rem 1rem',
+                  backgroundColor: '#be123c',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '0.5rem',
+                  fontSize: '0.875rem',
+                  fontWeight: 700,
+                  cursor: (isSubmittingFinal || !finalReadingText.trim()) ? 'default' : 'pointer',
+                  opacity: (isSubmittingFinal || !finalReadingText.trim()) ? 0.55 : 1,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '0.4rem',
+                  boxShadow: '0 4px 12px rgba(190, 18, 60, 0.28)'
+                }}
+              >
+                <Lock size={15} />
+                <span>Final Sign-Off &amp; Lock</span>
+              </button>
+            </div>
+          ) : isUserAssignedToFinalEditor && !canEditWorkspace && !isFinalized ? (
+            <div
+              style={{
+                padding: '0.6rem 0.75rem',
+                backgroundColor: 'var(--theme-box-bg, #142037)',
+                borderRadius: '0.5rem',
+                border: '1px dashed var(--theme-border, #334155)',
+                fontSize: '0.75rem',
+                color: 'var(--theme-text-muted)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.45rem'
+              }}
+            >
+              <BookOpen size={14} />
+              <span>
+                {verse.isReferenceOnly
+                  ? `Reference Mode: Final sign-off unlocks once ${currentBook} is initialized in Settings.`
+                  : `Pending Drafter Upload: Final sign-off unlocks once ${verse.verse} is drafted and uploaded.`}
+              </span>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+              <div
+                lang="kn"
+                style={{
+                  padding: '0.65rem 0.75rem',
+                  backgroundColor: 'var(--theme-box-bg, #142037)',
+                  borderRadius: '0.5rem',
+                  border: '1px solid var(--theme-border, #1e293b)',
+                  fontFamily: 'Noto Sans Kannada, var(--font-kannada, sans-serif)',
+                  fontSize: `${fontSize}px`,
+                  lineHeight: 1.65,
+                  color: 'var(--theme-text)'
+                }}
+              >
+                {verse.finalReading || (
+                  <em style={{ color: 'var(--theme-text-muted)', fontSize: '0.8125rem', fontFamily: 'var(--font-sans, sans-serif)' }}>
+                    Final reading has not yet been submitted by Final Editor.
+                  </em>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
+                <Lock size={12} />
+                <span>
+                  {isFinalized
+                    ? 'This verse is finalized and locked against further edits.'
+                    : !isFocusEditable
+                    ? 'Read-only view for your role.'
+                    : 'Only the assigned Final Editor can edit or publish the canonical reading.'}
+                </span>
+              </div>
+              {isFinalized && hasAdminAccess && onUnlockVerse && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginTop: '0.2rem', flexWrap: 'wrap' }}>
+                  {confirmUnlock ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isUnlocking}
+                        onClick={async () => {
+                          setIsUnlocking(true);
+                          try {
+                            await onUnlockVerse(verse);
+                            setConfirmUnlock(false);
+                          } finally {
+                            setIsUnlocking(false);
+                          }
+                        }}
+                        style={{
+                          flex: 1,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '0.35rem',
+                          padding: '0.5rem 0.75rem',
+                          backgroundColor: '#d97706',
+                          color: '#ffffff',
+                          border: 'none',
+                          borderRadius: '0.5rem',
+                          fontSize: '0.75rem',
+                          fontWeight: 700,
+                          cursor: isUnlocking ? 'wait' : 'pointer'
+                        }}
+                      >
+                        <Unlock size={14} />
+                        <span>{isUnlocking ? 'Unlocking…' : 'Confirm Unlock?'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isUnlocking}
+                        onClick={() => setConfirmUnlock(false)}
+                        style={{
+                          padding: '0.5rem 0.75rem',
+                          backgroundColor: 'transparent',
+                          color: 'var(--theme-text-muted)',
+                          border: '1px solid var(--theme-border, #334155)',
+                          borderRadius: '0.5rem',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUnlock(true)}
+                      style={{
+                        width: '100%',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '0.35rem',
+                        padding: '0.5rem 0.75rem',
+                        backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                        color: '#f59e0b',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        borderRadius: '0.5rem',
+                        fontSize: '0.75rem',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <Unlock size={14} />
+                      <span>Unlock Verse (Admin)</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── 5. Fixed Deliberate Action Dock (Centered just above bottom navigation) ── */}
       <div
@@ -1410,12 +1841,11 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
         <button
           type="button"
           onClick={() => {
-            const r = (currentUser?.role || '').toLowerCase();
-            if (r.includes('tech')) setDrawerDiscipline('tech');
-            else if (r.includes('style') || r.includes('lang')) setDrawerDiscipline('style');
-            else if (r.includes('ortho')) setDrawerDiscipline('ortho');
-            else if (r.includes('theo')) setDrawerDiscipline('theo');
-            else if (r.includes('comm')) setDrawerDiscipline('comm');
+            const preferred =
+              myPendingDisciplines[0]?.key ||
+              myAssignedDisciplines[0]?.key ||
+              roleToDrawerDiscipline(currentUser?.role);
+            setDrawerDiscipline(preferred as 'tech' | 'style' | 'ortho' | 'theo' | 'comm');
             setShowDisciplineModal(false);
             setShowDeliberationDrawer(true);
           }}
@@ -1495,7 +1925,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* ── Consolidated Header (Row 1 & Row 2) ── */}
+            {/* ── Consolidated Header (Row 1 Discipline Selector & Row 2 Status) ── */}
             <div
               style={{
                 backgroundColor: 'var(--theme-box-bg, #142037)',
@@ -1504,7 +1934,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                 flexShrink: 0
               }}
             >
-              {/* Row 1: Active Discipline + Switcher Button + Close ✕ */}
+              {/* Row 1: Discipline Selector + Verse + Close ✕ */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0 }}>
                   <button
@@ -1523,12 +1953,13 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                       fontWeight: 700,
                       cursor: 'pointer'
                     }}
-                    title="Tap to switch discipline"
+                    title="Tap to inspect another discipline"
                   >
+                    <span>{disciplines.find((d) => d.key === drawerDiscipline)?.icon}</span>
                     <span style={{ whiteSpace: 'nowrap' }}>
                       {disciplines.find((d) => d.key === drawerDiscipline)?.label} Review
                     </span>
-                    <ChevronDown size={13} style={{ color: '#38bdf8' }} />
+                    <ChevronDown size={13} style={{ color: isAssigned ? '#38bdf8' : '#f59e0b' }} />
                   </button>
 
                   <span style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)', whiteSpace: 'nowrap' }}>
@@ -1729,8 +2160,31 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                         <b style={{ color: isSelf ? '#60a5fa' : '#38bdf8' }}>
                           {isSelf ? 'You' : cmt.authorName}
                         </b>
+                        {cmt.isApproval && (
+                          <span style={{ fontSize: '0.625rem', fontWeight: 700, padding: '0.05rem 0.35rem', borderRadius: '0.25rem', backgroundColor: '#dcfce7', color: '#166534', border: '1px solid #86efac' }}>
+                            ✓ Approved (Y)
+                          </span>
+                        )}
                         <span>·</span>
-                        <span>{cmt.timestamp}</span>
+                        <span>{cmt.timeAgo || cmt.timestamp}</span>
+                        {hasAdminAccess && onDeleteComment && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteComment(verse, cmt)}
+                            title={cmt.isApproval ? 'Admin: Delete entry & revoke approval' : 'Admin: Delete comment'}
+                            style={{
+                              background: 'none',
+                              border: 'none',
+                              color: '#94a3b8',
+                              cursor: 'pointer',
+                              padding: '0 0.15rem',
+                              display: 'inline-flex',
+                              alignItems: 'center'
+                            }}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
                       </div>
                       <div
                         style={{
@@ -1765,7 +2219,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
               }}
             >
               {/* Row 1: Comment Composer */}
-              {isAssigned ? (
+              {isAssigned && canEditWorkspace ? (
                 <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
                   <input
                     type="text"
@@ -1827,13 +2281,27 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                 >
                   <Lock size={12} color="#64748b" />
                   <span>
-                    Read-only observer for <strong>{disciplines.find((d) => d.key === drawerDiscipline)?.label}</strong>. Assigned to {disciplines.find((d) => d.key === drawerDiscipline)?.reviewer}.
+                    {isFinalized
+                      ? `Finalized & Locked: ${verse.verse} is published. All reviews and comments are locked.`
+                      : !isFocusEditable
+                      ? `Read-only observation mode for your role.`
+                      : !canEditWorkspace
+                      ? isDraftMissing
+                        ? `Pending Drafter Upload: Review and confirmation unlock once ${verse.verse} is drafted and uploaded.`
+                        : `Reference Mode: Review actions unlock once ${currentBook} is initialized.`
+                      : !isWithinUserScope
+                        ? `Read-only outside your assigned Book & Chapter scope (${verse.verse} is not in your scope).`
+                        : (
+                        <>
+                          Read-only observer for <strong>{disciplines.find((d) => d.key === drawerDiscipline)?.label}</strong>. Assigned to {disciplines.find((d) => d.key === drawerDiscipline)?.reviewer}.
+                        </>
+                      )}
                   </span>
                 </div>
               )}
 
               {/* Row 2: Confirm (Y) Action Button */}
-              {isAssigned && (
+              {isAssigned && canEditWorkspace && (
                 <div>
                   {disciplines.find((d) => d.key === drawerDiscipline)?.confirmed ? (
                     <div
@@ -1959,7 +2427,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
               {disciplines.map((d) => {
                 const isSelected = drawerDiscipline === d.key;
-                
+
                 // Get all active members assigned to this discipline, supporting both single role and dual roles (m.role and m.roles)
                 const assignedMembers = (team || [])
                   .filter((m) => {
@@ -2020,7 +2488,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                           color: isSelected ? '#38bdf8' : 'var(--theme-text)'
                         }}
                       >
-                        {d.label} Review
+                        {d.icon} {d.label} Review
                       </span>
                       {/* Individual names cleanly arranged under each discipline title - no icon, no ellipsis */}
                       <span
@@ -2034,24 +2502,21 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                       </span>
                     </div>
 
-                    {/* Only show Confirmed status; Awaiting status and message counts removed */}
-                    {d.confirmed && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexShrink: 0 }}>
-                        <span
-                          style={{
-                            padding: '0.15rem 0.45rem',
-                            borderRadius: '9999px',
-                            fontSize: '0.625rem',
-                            fontWeight: 700,
-                            backgroundColor: 'rgba(16, 185, 129, 0.15)',
-                            color: '#10b981',
-                            border: '1px solid rgba(16, 185, 129, 0.3)'
-                          }}
-                        >
-                          ● Confirmed
-                        </span>
-                      </div>
-                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexShrink: 0 }}>
+                      <span
+                        style={{
+                          padding: '0.15rem 0.45rem',
+                          borderRadius: '9999px',
+                          fontSize: '0.625rem',
+                          fontWeight: 700,
+                          backgroundColor: d.confirmed ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
+                          color: d.confirmed ? '#10b981' : '#f59e0b',
+                          border: d.confirmed ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(245, 158, 11, 0.3)'
+                        }}
+                      >
+                        {d.confirmed ? '✓ Approved' : '⏳ Pending'}
+                      </span>
+                    </div>
                   </button>
                 );
               })}
@@ -2100,17 +2565,54 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                 <X size={16} />
               </button>
             </div>
-            <div style={{ fontFamily: 'Noto Sans Kannada', fontSize: '1.25rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.35rem' }}>
-              {inspectingWordPair.kannada}
-            </div>
-            <div style={{ fontSize: '0.9375rem', color: 'var(--theme-text-muted)', fontStyle: 'italic', marginBottom: '1rem' }}>
-              "{inspectingWordPair.english}"
-            </div>
+            {inspectingWordPair.kannadaHtml ? (
+              <div
+                lang="kn"
+                className="word-pair-kannada"
+                style={{ fontFamily: 'Noto Sans Kannada, var(--font-kannada, sans-serif)', fontSize: '1.25rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.35rem', lineHeight: 1.5 }}
+                dangerouslySetInnerHTML={{ __html: inspectingWordPair.kannadaHtml }}
+              />
+            ) : (
+              <div style={{ fontFamily: 'Noto Sans Kannada, var(--font-kannada, sans-serif)', fontSize: '1.25rem', fontWeight: 700, color: 'var(--theme-text)', marginBottom: '0.35rem', lineHeight: 1.5 }}>
+                {inspectingWordPair.kannada}
+              </div>
+            )}
+            {inspectingWordPair.englishHtml ? (
+              <div
+                style={{ fontSize: '0.9375rem', color: 'var(--theme-text-muted)', fontStyle: 'italic', marginBottom: '1rem', lineHeight: 1.45 }}
+                dangerouslySetInnerHTML={{ __html: inspectingWordPair.englishHtml }}
+              />
+            ) : (
+              <div style={{ fontSize: '0.9375rem', color: 'var(--theme-text-muted)', fontStyle: 'italic', marginBottom: '1rem', lineHeight: 1.45 }}>
+                "{inspectingWordPair.english}"
+              </div>
+            )}
             <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--theme-text-muted)', lineHeight: 1.4 }}>
               Drafter literal alignment verified for {verse.verse}. Cross-referenced with KJV base reading.
             </p>
           </div>
         </div>
+      )}
+
+      {/* ── Y / N Impact Confirmation Modal ── */}
+      {impactConfig && (
+        <ApprovalImpactModal
+          isOpen={showImpactModal}
+          verseRef={verse.verse}
+          actionType={impactConfig.actionType}
+          stageTitle={impactConfig.stageTitle}
+          roleName={impactConfig.roleName}
+          userName={currentUser?.name || 'Team Member'}
+          commentText={impactConfig.commentText}
+          nextVerseRef={impactConfig.nextVerseRef}
+          onConfirmY={async () => {
+            await impactConfig.onConfirm();
+            setShowImpactModal(false);
+          }}
+          onDeclineN={() => setShowImpactModal(false)}
+          onClose={() => setShowImpactModal(false)}
+          isSubmitting={isSubmitting || isSubmittingFinal}
+        />
       )}
     </div>
   );

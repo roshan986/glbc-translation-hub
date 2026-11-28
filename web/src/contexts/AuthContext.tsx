@@ -5,8 +5,14 @@ import {
   signOut as fbSignOut,
   onAuthStateChanged
 } from 'firebase/auth';
-import { auth, googleProvider, isFirebaseConfigured } from '../services/firebase';
-import { setApiAuthToken, fetchPermissionsApi, savePermissionsApi } from '../services/api';
+import { auth, db, googleProvider, isFirebaseConfigured } from '../services/firebase';
+import { setApiAuthToken, fetchPermissionsApi, savePermissionsApi, clearVerseCache } from '../services/api';
+import {
+  subscribeFirestoreTeam,
+  subscribeFirestoreRbac,
+  saveFirestorePermissions,
+  getBackendMode
+} from '../services/firestoreService';
 import type {
   TeamMember,
   AuthUser,
@@ -24,6 +30,9 @@ interface AuthContextValue {
   error: string | null;
   unregisteredEmail: string | null;
   isSuperAdmin: boolean;
+  previewRoleMode: boolean;
+  setPreviewRoleMode: (enabled: boolean) => void;
+  firestoreTeam: TeamMember[] | null;
   showPinModal: boolean;
   activeRole: string;
   availableRoles: string[];
@@ -42,7 +51,12 @@ interface AuthContextValue {
   bypassForDemo: () => void;
 }
 
-const AuthContext = createContext<AuthContextValue | null>(null);
+// Persist single AuthContext identity across Vite HMR reloads so child consumers never lose provider binding
+const GLOBAL_AUTH_CONTEXT_KEY = '__glbc_auth_context__';
+const AuthContext: React.Context<AuthContextValue | null> =
+  ((globalThis as Record<string, unknown>)[GLOBAL_AUTH_CONTEXT_KEY] as React.Context<AuthContextValue | null> | undefined) ??
+  createContext<AuthContextValue | null>(null);
+(globalThis as Record<string, unknown>)[GLOBAL_AUTH_CONTEXT_KEY] = AuthContext;
 
 const ADMIN_EMAILS: string[] = (import.meta.env.VITE_ADMIN_EMAIL || '')
   .split(',')
@@ -58,7 +72,7 @@ const ADMIN_PIN: string = (import.meta.env.VITE_ADMIN_PIN || '1234').trim();
 // every device (phone or laptop) to clear old legacy cached users/sessions
 // and force a clean, secure Google login.
 // =============================================================================
-const CURRENT_AUTH_RELEASE_VERSION = 'glbc_auth_v2.2_enforce_login';
+const CURRENT_AUTH_RELEASE_VERSION = 'glbc_auth_v2.3_firestore_role_sync';
 
 const ALL_ROLES = [
   'Drafter',
@@ -85,8 +99,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
   const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(() => {
     return sessionStorage.getItem('glbc_super_admin') === 'true';
   });
+  const [previewRoleMode, setPreviewRoleMode] = useState<boolean>(false);
   const [showPinModal, setShowPinModal] = useState<boolean>(false);
   const [activeRoleOverride, setActiveRoleOverride] = useState<string | null>(null);
+  const [firestoreTeam, setFirestoreTeam] = useState<TeamMember[] | null>(null);
+  const [rbacAdminEmails, setRbacAdminEmails] = useState<string[]>(ADMIN_EMAILS);
 
   // ===========================================================================
   // LAYMAN EXPLANATION FOR DEMO USER RESTRICTION:
@@ -141,8 +158,10 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     }
   });
 
-  // Fetch initial permissions from backend API
+  // Fetch initial permissions from Sheets only when in legacy Google Sheets mode;
+  // in Firebase mode, subscribeFirestoreRbac loads settings/rbac directly in real time.
   useEffect(() => {
+    if (getBackendMode() === 'firestore') return;
     let isMounted = true;
     fetchPermissionsApi().then((res) => {
       if (isMounted && res.success && res.permissions) {
@@ -153,6 +172,42 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       isMounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!db || !firebaseUser) {
+      setFirestoreTeam(null);
+      return;
+    }
+
+    const unsubTeam = subscribeFirestoreTeam((members) => {
+      if (members.length > 0) {
+        setFirestoreTeam(members);
+      } else {
+        setFirestoreTeam(null);
+      }
+    });
+
+    const unsubRbac = subscribeFirestoreRbac(({ permissions, adminEmails }) => {
+      if (permissions && Object.keys(permissions).length > 0) {
+        setPermissionsMap(permissions);
+        try {
+          localStorage.setItem('glbc_rbac_permissions', JSON.stringify(permissions));
+        } catch {}
+      }
+      if (adminEmails && adminEmails.length > 0) {
+        setRbacAdminEmails(Array.from(new Set([...ADMIN_EMAILS, ...adminEmails])));
+      }
+    });
+
+    return () => {
+      unsubTeam();
+      unsubRbac();
+    };
+  }, [firebaseUser]);
+
+  const effectiveTeam = useMemo<TeamMember[]>(() => {
+    return firestoreTeam && firestoreTeam.length > 0 ? firestoreTeam : team;
+  }, [firestoreTeam, team]);
 
   const clearError = useCallback(() => {
     setError(null);
@@ -193,7 +248,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     return () => unsubscribe();
   }, []);
 
-  // Check email registration & admin status when user or team list changes
+  // Check email registration & admin status when user or effectiveTeam list changes
   useEffect(() => {
     if (!firebaseUser) return;
 
@@ -201,10 +256,10 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     if (!email) return;
 
     // Check if user is in designated admin emails
-    const isAdminEmail = ADMIN_EMAILS.includes(email);
+    const isAdminEmail = ADMIN_EMAILS.includes(email) || rbacAdminEmails.includes(email);
 
-    // Find match in team config
-    const matched = team.find(
+    // Find match in effective team config (real-time Firestore or Sheets fallback)
+    const matched = effectiveTeam.find(
       (m) => m.email && m.email.toLowerCase().trim() === email && m.active
     );
 
@@ -223,30 +278,31 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
         setShowPinModal(true);
       }
     }
-  }, [firebaseUser, team, isSuperAdmin]);
+  }, [firebaseUser, effectiveTeam, isSuperAdmin, rbacAdminEmails]);
 
-  // Construct AuthUser
+  // Construct AuthUser (P10 fix: Admin uses real Config roles unless Preview Any Role is explicitly toggled)
   const authUser = useMemo<AuthUser | null>(() => {
     if (demoUser) return demoUser;
 
     if (!firebaseUser) return null;
 
     const email = (firebaseUser.email || '').toLowerCase().trim();
-    const matched = team.find(
+    const matched = effectiveTeam.find(
       (m) => m.email && m.email.toLowerCase().trim() === email && m.active
     ) || null;
 
-    if (!matched && !ADMIN_EMAILS.includes(email)) {
+    const isAdminEmail = ADMIN_EMAILS.includes(email) || rbacAdminEmails.includes(email);
+    if (!matched && !isAdminEmail) {
       return null;
     }
 
-    const availableRoles = isSuperAdmin
-      ? ALL_ROLES
-      : matched?.roles && matched.roles.length > 0
+    const realRoles = matched?.roles && matched.roles.length > 0
       ? matched.roles
       : matched?.role
       ? [matched.role]
       : ['Drafter'];
+
+    const availableRoles = (isSuperAdmin && previewRoleMode) ? ALL_ROLES : realRoles;
 
     const effectiveRole = activeRoleOverride && availableRoles.includes(activeRoleOverride)
       ? activeRoleOverride
@@ -261,9 +317,11 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       isSuperAdmin,
       matchedMember: matched,
       activeRole: effectiveRole,
-      availableRoles
+      availableRoles,
+      realRoles,
+      isPreviewMode: isSuperAdmin && previewRoleMode
     };
-  }, [firebaseUser, team, isSuperAdmin, idToken, activeRoleOverride, demoUser]);
+  }, [firebaseUser, effectiveTeam, isSuperAdmin, previewRoleMode, idToken, activeRoleOverride, demoUser, rbacAdminEmails]);
 
   // Derive TeamMember for compatibility with existing components
   const currentUser = useMemo<TeamMember | null>(() => {
@@ -313,12 +371,22 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
   const signOut = useCallback(async () => {
     clearError();
     setIsSuperAdmin(false);
+    setPreviewRoleMode(false);
     sessionStorage.removeItem('glbc_super_admin');
     localStorage.removeItem('glbc_demo_user');
     setDemoUser(null);
     setActiveRoleOverride(null);
     setShowPinModal(false);
     setApiAuthToken(null);
+    clearVerseCache();
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i);
+        if (k && (k.startsWith('glbc_bundle_') || k.startsWith('glbc_verses_'))) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {}
 
     if (auth) {
       try {
@@ -398,6 +466,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     async (newMap: TeamPermissionsMap): Promise<boolean> => {
       try {
         setPermissionsMap(newMap);
+        if (db && (getBackendMode() === 'firestore' || firestoreTeam !== null)) {
+          const fsRes = await saveFirestorePermissions(
+            newMap,
+            rbacAdminEmails,
+            authUser?.email || ADMIN_EMAILS[0] || 'admin'
+          );
+          if (fsRes.success) return true;
+        }
         const res = await savePermissionsApi(newMap, authUser?.email || undefined);
         return res.success;
       } catch (err) {
@@ -405,7 +481,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
         return false;
       }
     },
-    [authUser?.email]
+    [authUser?.email, firestoreTeam, rbacAdminEmails]
   );
 
   const bypassForDemo = useCallback(() => {
@@ -433,6 +509,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       error,
       unregisteredEmail,
       isSuperAdmin,
+      previewRoleMode,
+      setPreviewRoleMode,
+      firestoreTeam,
       showPinModal,
       activeRole: authUser?.activeRole || 'Drafter',
       availableRoles: authUser?.availableRoles || [],
@@ -458,6 +537,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       error,
       unregisteredEmail,
       isSuperAdmin,
+      previewRoleMode,
+      setPreviewRoleMode,
+      firestoreTeam,
       showPinModal,
       permissionsMap,
       hasAdminAccess,

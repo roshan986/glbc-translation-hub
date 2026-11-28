@@ -637,7 +637,7 @@ export const BookChapterModal: React.FC<BookChapterModalProps> = ({
                           display: 'inline-block',
                           flexShrink: 0
                         }}
-                        title="Active translation sheet"
+                        title="Active translation book"
                       />
                     )}
                   </div>

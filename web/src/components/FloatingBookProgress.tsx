@@ -31,14 +31,7 @@ export const FloatingBookProgress: React.FC<FloatingBookProgressProps> = ({
 
     const interval = setInterval(() => {
       if (!isHovered) {
-        setSecondsRemaining((prev) => {
-          if (prev <= 1) {
-            clearInterval(interval);
-            onClose();
-            return 0;
-          }
-          return prev - 1;
-        });
+        setSecondsRemaining((prev) => (prev <= 1 ? 0 : prev - 1));
       }
     }, 1000);
 
@@ -48,6 +41,13 @@ export const FloatingBookProgress: React.FC<FloatingBookProgressProps> = ({
       clearInterval(interval);
     };
   }, [isOpen, isHovered, book]);
+
+  // Close outside setState updater to avoid updating parent during FloatingBookProgress render
+  useEffect(() => {
+    if (isOpen && secondsRemaining <= 0 && !isHovered) {
+      onClose();
+    }
+  }, [isOpen, secondsRemaining, isHovered, onClose]);
 
   if (!isOpen) return null;
 

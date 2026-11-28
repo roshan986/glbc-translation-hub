@@ -16,13 +16,24 @@ import {
   Sliders,
   X,
   Phone,
-  CheckCircle2
+  CheckCircle2,
+  Lock
 } from 'lucide-react';
-import { generateWeeklySummaryText } from '../../services/api';
+import { generateWeeklySummaryText } from '../../utils/reporting';
 import { CoordinatorWhatsAppModal } from '../CoordinatorWhatsAppModal';
 import { calculatePacingStats } from '../../utils/pacingEngine';
+import {
+  ANALYTICS_STAGE_CONFIGS as STAGE_CONFIGS,
+  ANALYTICS_BOTTLENECK_CONFIGS as BOTTLENECK_CONFIGS,
+  type BottleneckKey,
+  getBottleneckCount,
+  getAssignedMembersForStage,
+  countUniqueActiveMembers,
+  isAnalyticsBookUninitialized
+} from '../../utils/analyticsHelpers';
 import { showToast } from '../../utils/toast';
 import { getSmartInitials, getRoleAvatarColor } from '../../utils/userUtils';
+import { useAuth } from '../../contexts/AuthContext';
 
 interface TabletAnalyticsViewProps {
   analytics: BookAnalytics;
@@ -31,36 +42,6 @@ interface TabletAnalyticsViewProps {
   availableBooks?: string[];
   onNavigateToSettings?: () => void;
   onRefresh?: () => void;
-}
-
-const STAGE_CONFIGS = [
-  { label: '1. Not Started', desc: 'Draft text or drafter confirmation pending', key: 'notStarted' as const, color: '#94a3b8' },
-  { label: '2. Awaiting Review', desc: 'Drafter confirmed (Y), waiting for 1st reviewer', key: 'awaitingReview' as const, color: '#38bdf8' },
-  { label: '3. Under Active Review', desc: '1–3 reviewers confirmed (Tech, Style, Ortho, Theo)', key: 'underReview' as const, color: '#2563eb' },
-  { label: '4. Awaiting Committee', desc: 'All 4 reviewers confirmed, ready for consensus', key: 'awaitingCommittee' as const, color: '#f59e0b' },
-  { label: '5. Needs Final Editor', desc: 'Committee confirmed (Y), awaiting Final Editor sign-off', key: 'needsFinal' as const, color: '#ea580c' },
-  { label: '6. Completed (Done)', desc: 'Final Reading entered & Final Confirm is Y', key: 'done' as const, color: '#10b981' }
-] as const;
-
-const BOTTLENECK_CONFIGS = [
-  { key: 'orthographic', title: 'Orthographic Review', shortTitle: 'Orthography', icon: '📝' },
-  { key: 'style',        title: 'Style & Language Review', shortTitle: 'Style', icon: '✒️' },
-  { key: 'technical',   title: 'Technical Review', shortTitle: 'Technical', icon: '🏛️' },
-  { key: 'theological', title: 'Theological Review', shortTitle: 'Theology', icon: '📖' },
-  { key: 'committee',   title: 'Committee Consensus', shortTitle: 'Committee', icon: '👥' },
-  { key: 'final',       title: 'Final Editor Sign-Off', shortTitle: 'Final Editor', icon: '✍️' }
-] as const;
-
-type BottleneckKey = typeof BOTTLENECK_CONFIGS[number]['key'];
-
-function getBottleneckCount(
-  key: BottleneckKey,
-  bottlenecks: BookAnalytics['bottlenecks'],
-  stages: BookAnalytics['stages']
-): number {
-  if (key === 'committee') return bottlenecks.committee || stages.awaitingCommittee;
-  if (key === 'final') return bottlenecks.finalEditor || stages.needsFinal;
-  return bottlenecks[key as keyof typeof bottlenecks] ?? 0;
 }
 
 interface KpiInspectionData {
@@ -82,6 +63,8 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
   onNavigateToSettings,
   onRefresh
 }) => {
+  const { canEdit } = useAuth();
+  const isAnalyticsEditable = canEdit('analytics');
   const { total, completed, completionRate, stages, bottlenecks } = analytics;
 
   const [copied, setCopied] = useState<boolean>(false);
@@ -113,16 +96,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
 
   const remaining = Math.max(0, total - completed);
 
-  const uniqueActiveMembers = useMemo(() => {
-    const seen = new Set<string>();
-    return team.filter((m) => {
-      if (m.active === false) return false;
-      const key = m.email || m.name;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    }).length;
-  }, [team]);
+  const uniqueActiveMembers = useMemo(() => countUniqueActiveMembers(team), [team]);
 
   const inMotion = stages.awaitingReview + stages.underReview + stages.awaitingCommittee + stages.needsFinal;
 
@@ -142,27 +116,11 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
     }
   };
 
-  const getAssignedMembers = (roleKey: string): TeamMember[] => {
-    const k = roleKey.toLowerCase();
-    return team.filter((m) => {
-      if (m.active === false) return false;
-      const combinedRoles = [...(m.roles || []), m.role].map((r) => r.toLowerCase());
-      return combinedRoles.some((r) => {
-        if (k === 'orthographic') return r.includes('ortho');
-        if (k === 'style') return r.includes('style') || r.includes('lang');
-        if (k === 'technical') return r.includes('tech');
-        if (k === 'theological') return r.includes('theo');
-        if (k === 'committee') return r.includes('comm');
-        if (k === 'final') return r.includes('final') || r.includes('edit');
-        return false;
-      });
-    });
-  };
+  const getAssignedMembers = (roleKey: string): TeamMember[] =>
+    getAssignedMembersForStage(team, roleKey);
 
   // Check if Book is Uninitialized
-  const isBookUninitialized =
-    analytics.isUninitialized ||
-    (availableBooks && availableBooks.length > 0 && !availableBooks.includes(currentBook));
+  const isBookUninitialized = isAnalyticsBookUninitialized(analytics, currentBook, availableBooks);
 
   if (isBookUninitialized) {
     return (
@@ -195,7 +153,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
               {currentBook} has not been initialized yet
             </h3>
             <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--theme-text-muted)', lineHeight: 1.5, maxWidth: '28rem' }}>
-              No worksheet for {currentBook} exists in Google Sheets yet. Initialize this book in Settings to track live analytics.
+              {currentBook} has not been initialized for translation yet. Initialize this book in Settings to track live analytics.
             </p>
           </div>
           {onNavigateToSettings && (
@@ -251,7 +209,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
             `Required Velocity: ${targetStats.requiredDailyPace} verses per day`,
             `Completed: ${completed} of ${total} verses (${completionRate}%)`
           ]
-        : ['Setting a target date activates the daily pacing calculation engine.', 'Configurable in Settings > Book & Sheet Setup.'],
+        : ['Setting a target date activates the daily pacing calculation engine.', 'Configurable in Settings > Book Setup.'],
       actionLabel: 'Configure Target Date in Settings',
       actionHandler: onNavigateToSettings
     },
@@ -265,7 +223,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
       details: [
         `Total Completed: ${completed} verses`,
         `Milestone Progress: ${completionRate}% of canonical ${currentBook}`,
-        `Sign-off Status: Final Reading verified & Final Confirm marked 'Y'`,
+        `Sign-off Status: Final canonical reading signed off and locked`,
         `Remaining to complete: ${remaining} verses`
       ]
     },
@@ -306,7 +264,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
       color: '#64748b',
       details: [
         `Verses Not Started: ${stages.notStarted}`,
-        'Draft text missing or drafter has not yet marked confirmation (Col F = "Y")'
+        'Draft text not yet uploaded or drafter confirmation pending.'
       ]
     },
     {
@@ -331,7 +289,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
       color: '#0d9488',
       details: [
         `Active Team Members: ${uniqueActiveMembers} unique scholars`,
-        `Total Role Slots: ${team.length} configured in ⚙ Config`
+        `Total Role Slots: ${team.length} configured in Team Directory`
       ],
       actionLabel: 'View Team Directory in Settings',
       actionHandler: onNavigateToSettings
@@ -415,6 +373,25 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
         )}
       </div>
 
+      {!isAnalyticsEditable && (
+        <div
+          style={{
+            backgroundColor: 'rgba(59, 130, 246, 0.1)',
+            border: '1px solid rgba(59, 130, 246, 0.3)',
+            borderRadius: '0.5rem',
+            padding: '0.5rem 0.875rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            fontSize: '0.75rem',
+            color: '#60a5fa'
+          }}
+        >
+          <Lock size={14} style={{ flexShrink: 0 }} />
+          <span><b>Read-Only Observation View:</b> You can monitor funnels and reports. WhatsApp alert dispatch is restricted for your role.</span>
+        </div>
+      )}
+
       {/* ── 2. Balanced 3x3 KPI Metrics Grid for Tablet ── */}
       <div>
         <div style={{
@@ -495,49 +472,91 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
       </div>
 
       {/* ── 3. WhatsApp Quick Alert Banner ── */}
-      <button
-        type="button"
-        onClick={() => setShowWhatsAppModal(true)}
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0.875rem 1.25rem',
-          backgroundColor: '#25D366',
-          color: '#ffffff',
-          border: 'none',
-          borderRadius: '0.625rem',
-          cursor: 'pointer',
-          boxShadow: '0 2px 6px rgba(37, 211, 102, 0.3)',
-          textAlign: 'left'
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-          <div style={{
-            width: '2.25rem',
-            height: '2.25rem',
-            borderRadius: '50%',
-            backgroundColor: '#ffffff',
-            color: '#25D366',
+      {isAnalyticsEditable ? (
+        <button
+          type="button"
+          onClick={() => setShowWhatsAppModal(true)}
+          style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'center',
-            fontWeight: 800,
-            fontSize: '1.125rem'
-          }}>
-            ↗
-          </div>
-          <div>
-            <div style={{ fontSize: '0.9375rem', fontWeight: 800, lineHeight: 1.2 }}>
-              Send WhatsApp Coordinator Alert
+            justifyContent: 'space-between',
+            padding: '0.875rem 1.25rem',
+            backgroundColor: '#25D366',
+            color: '#ffffff',
+            border: 'none',
+            borderRadius: '0.625rem',
+            cursor: 'pointer',
+            boxShadow: '0 2px 6px rgba(37, 211, 102, 0.3)',
+            textAlign: 'left'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            <div style={{
+              width: '2.25rem',
+              height: '2.25rem',
+              borderRadius: '50%',
+              backgroundColor: '#ffffff',
+              color: '#25D366',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontWeight: 800,
+              fontSize: '1.125rem'
+            }}>
+              ↗
             </div>
-            <div style={{ fontSize: '0.75rem', opacity: 0.9 }}>
-              Instantly notify active reviewers and editorial stages on WhatsApp
+            <div>
+              <div style={{ fontSize: '0.9375rem', fontWeight: 800, lineHeight: 1.2 }}>
+                Send WhatsApp Coordinator Alert
+              </div>
+              <div style={{ fontSize: '0.75rem', opacity: 0.9 }}>
+                Instantly notify active reviewers and editorial stages on WhatsApp
+              </div>
+            </div>
+          </div>
+          <ArrowUpRight size={20} />
+        </button>
+      ) : (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '0.875rem 1.25rem',
+            backgroundColor: 'var(--theme-box-bg, #1e293b)',
+            color: 'var(--theme-text-muted, #94a3b8)',
+            border: '1px solid var(--theme-border, #334155)',
+            borderRadius: '0.625rem',
+            opacity: 0.75,
+            cursor: 'not-allowed',
+            textAlign: 'left'
+          }}
+          title="WhatsApp notification dispatch is restricted for your role"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+            <div style={{
+              width: '2.25rem',
+              height: '2.25rem',
+              borderRadius: '50%',
+              backgroundColor: '#64748b',
+              color: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center'
+            }}>
+              <Lock size={16} />
+            </div>
+            <div>
+              <div style={{ fontSize: '0.9375rem', fontWeight: 800, lineHeight: 1.2 }}>
+                Send WhatsApp Coordinator Alert (Read-Only)
+              </div>
+              <div style={{ fontSize: '0.75rem', opacity: 0.85 }}>
+                Notification dispatch is restricted by administrator policy
+              </div>
             </div>
           </div>
         </div>
-        <ArrowUpRight size={20} />
-      </button>
+      )}
 
       {/* ── 4. Full 6-Stage Translation Funnel ── */}
       <div style={{
@@ -705,7 +724,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
                       👤 {assigned.map((m) => m.name.split(' ')[0]).join(', ')}
                     </span>
                   ) : (
-                    <span style={{ color: '#d97706' }}>⚠️ Unassigned in Config</span>
+                    <span style={{ color: '#d97706' }}>⚠️ Unassigned</span>
                   )}
                 </div>
               </div>
@@ -1015,7 +1034,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
                         </div>
                       </div>
 
-                      {member.phone && (
+                      {member.phone && isAnalyticsEditable && (
                         <a
                           href={`https://wa.me/${member.phone.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hi ${member.name}, you have ${inspectingBottleneck.count} verses pending in ${inspectingBottleneck.title} for ${currentBook}. Please review in GLBC translation workspace.`)}`}
                           target="_blank"
@@ -1049,7 +1068,7 @@ export const TabletAnalyticsView: React.FC<TabletAnalyticsViewProps> = ({
                   fontSize: '0.8125rem',
                   lineHeight: 1.4
                 }}>
-                  ⚠️ No active team member is currently assigned to this role in ⚙ Config.
+                  ⚠️ No active team member is currently assigned to this role in Team Directory.
                 </div>
               )}
             </div>

@@ -20,14 +20,13 @@ import { useMediaQuery } from './hooks/useMediaQuery';
 import { MobileFocusView } from './components/mobile/MobileFocusView';
 import { MobileAnalyticsView } from './components/mobile/MobileAnalyticsView';
 import { MobileSettingsView } from './components/mobile/MobileSettingsView';
-import { TabletFocusView } from './components/tablet/TabletFocusView';
 import { TabletAnalyticsView } from './components/tablet/TabletAnalyticsView';
 import { TabletSettingsView } from './components/tablet/TabletSettingsView';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { LoginPage } from './components/LoginPage';
 import { AdminPinModal } from './components/AdminPinModal';
 import { SecurityConsole } from './components/SecurityConsole';
-import type { VerseItem, TeamMember, ReviewerRole, BookAnalytics, ParsedImportVerse, VerseApprovals, VerseConfirms, BgTheme } from './types';
+import type { VerseItem, TeamMember, ReviewerRole, BookAnalytics, ParsedImportVerse, VerseApprovals, VerseConfirms, BgTheme, CommentItem, MemberScope, DisciplineKey } from './types';
 import {
   fetchVerses,
   fetchInitialBundle,
@@ -44,8 +43,30 @@ import {
   isLiveApiConfigured,
   fetchAnalytics
 } from './services/api';
+import {
+  getBackendMode,
+  setBackendMode,
+  checkFirestoreHasMigratedData,
+  fetchFirestoreBooks,
+  subscribeFirestoreBooks,
+  fetchFirestoreVerses,
+  subscribeFirestoreChapterVerses,
+  fetchFirestoreAnalytics,
+  subscribeFirestoreAnalytics,
+  initFirestoreBook,
+  submitFirestoreReview,
+  submitFirestoreFinal,
+  unlockFirestoreFinalVerse,
+  importVersesToFirestore,
+  saveFirestoreMember,
+  softDeleteFirestoreComment,
+  roleToDisciplineKey,
+  deriveVerseStatus
+} from './services/firestoreService';
 import { roleToReviewKey } from './utils/commentSync';
-import { computeVerseApprovals, formatApprovalSignature } from './utils/approvalEngine';
+import { computeVerseApprovals, formatApprovalSignature, isMemberScopedToVerse, sanitizeEmailKey } from './utils/approvalEngine';
+import { getVerseKey, hasDrafterProposal, isVerseMissingDraft } from './utils/verseKey';
+import { showToast } from './utils/toast';
 import { getBookTotalVerses } from './services/kjvService';
 import { Eye, BarChart3, Sliders } from 'lucide-react';
 
@@ -58,6 +79,9 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     authUser,
     currentUser: authCurrentUser,
     isSuperAdmin,
+    previewRoleMode,
+    setPreviewRoleMode,
+    firestoreTeam,
     showPinModal,
     verifyAdminPin,
     dismissPinModal,
@@ -81,9 +105,10 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
   const initialChapter = (initialChapRaw && !isNaN(parseInt(initialChapRaw, 10))) ? parseInt(initialChapRaw, 10) : 1;
   const initialVerseTarget = initialParams?.get('verse') || null;
 
-  const initialBundle = getCachedInitialBundle(initialBook, initialChapter);
+  const initialMode = getBackendMode();
+  const initialBundle = initialMode === 'sheets' ? getCachedInitialBundle(initialBook, initialChapter) : null;
 
-  const [books, setBooks] = useState<string[]>(initialBundle?.books || ['Romans', 'Galatians', 'Ephesians']);
+  const [books, setBooks] = useState<string[]>(initialBundle?.books || ['Romans']);
   const [currentBook, setCurrentBook] = useState<string>(initialBook);
   const [currentChapter, setCurrentChapter] = useState<number>(initialChapter);
   const [team, setTeam] = useState<TeamMember[]>(initialBundle?.team || []);
@@ -137,6 +162,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
   const [showBookModal, setShowBookModal] = useState<boolean>(false);
   const [showConnectionModal, setShowConnectionModal] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(!initialBundle);
+  const [backendMode, setLocalBackendMode] = useState<'firestore' | 'sheets'>(() => getBackendMode());
   const [isLiveConnected, setIsLiveConnected] = useState<boolean>(isLiveApiConfigured());
   const [pendingTargetVerse, setPendingTargetVerse] = useState<string | null>(initialVerseTarget);
   const isMobile = useMediaQuery('(max-width: 640px)');
@@ -165,10 +191,58 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
   }, [bgTheme]);
 
   const isInitialMount = useRef(true);
+  const teamRef = useRef<TeamMember[]>(team);
+  useEffect(() => {
+    teamRef.current = team;
+  }, [team]);
+
+  // Sync team state in real time whenever Firestore team snapshot updates & refresh approvals
+  useEffect(() => {
+    if (firestoreTeam && firestoreTeam.length > 0) {
+      setTeam(firestoreTeam);
+      teamRef.current = firestoreTeam;
+      if (onTeamSync) onTeamSync(firestoreTeam);
+      setVerses((prev) =>
+        prev.map((v) => ({
+          ...v,
+          approvals: computeVerseApprovals(
+            v.reviews,
+            v.confirms,
+            firestoreTeam,
+            v.reviewerApprovals,
+            v.stageSnapshots,
+            { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber }
+          )
+        }))
+      );
+    }
+  }, [firestoreTeam, onTeamSync, currentBook]);
 
   const reloadData = async () => {
     if (!initialBundle) setLoading(true);
     setIsLiveConnected(isLiveApiConfigured());
+
+    let activeMode = getBackendMode();
+    if (typeof window !== 'undefined' && !localStorage.getItem('glbc_backend_mode') && activeMode === 'firestore') {
+      const fsCheck = await checkFirestoreHasMigratedData();
+      if (!fsCheck.hasBooks && !fsCheck.hasTeam && isLiveApiConfigured()) {
+        setBackendMode('sheets');
+        activeMode = 'sheets';
+      }
+    }
+    setLocalBackendMode(activeMode);
+
+    if (activeMode === 'firestore') {
+      const [fsBooks, fsAnalytics] = await Promise.all([
+        fetchFirestoreBooks(),
+        fetchFirestoreAnalytics(currentBook, teamRef.current)
+      ]);
+      setBooks(fsBooks.length > 0 ? fsBooks : ['Romans']);
+      setAnalytics(fsAnalytics);
+      setLoading(false);
+      return;
+    }
+
     const bundle = await fetchInitialBundle(currentBook, currentChapter);
 
     setBooks(bundle.books);
@@ -181,7 +255,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           const matched = bundle.team.find((m) => m.name === prev.name || m.email === prev.email);
           if (matched) return matched;
         }
-        return bundle.team.find((m) => m.name.includes('Paul')) || bundle.team[0];
+        return bundle.team[0];
       });
     }
     setVerses(bundle.verses);
@@ -225,8 +299,91 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     reloadData();
   }, []);
 
-  // When chapter or book changes (skip initial mount to prevent redundant duplicate fetch)
+  const isVersePendingForMember = (v: VerseItem, user: TeamMember | null): boolean => {
+    if (!user || !user.role || v.isReferenceOnly || v.status === 'Done') return false;
+    if (!isMemberScopedToVerse(user, { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber })) {
+      return false;
+    }
+    const r = user.role.toLowerCase();
+    const hasDraft = hasDrafterProposal(v) && !isVerseMissingDraft(v);
+    if (r.includes('draft')) return !hasDraft;
+    if (!hasDraft) return false;
+    if (r.includes('tech')) return !v.confirms.tech;
+    if (r.includes('style')) return !v.confirms.style;
+    if (r.includes('ortho')) return !v.confirms.ortho;
+    if (r.includes('theo')) return !v.confirms.theo;
+    if (r.includes('comm')) return !v.confirms.comm;
+    if (r.includes('final')) return !v.confirms.final;
+    return false;
+  };
+
+  // Real-time Cloud Firestore initialized-books list (`books/*`)
   useEffect(() => {
+    if (backendMode !== 'firestore' || !authUser) return;
+    const unsubBooks = subscribeFirestoreBooks((liveBooks) => {
+      setBooks(liveBooks.length > 0 ? liveBooks : ['Romans']);
+    });
+    return () => unsubBooks();
+  }, [backendMode, authUser]);
+
+  // Real-time Cloud Firestore chapter subscription (FMR-11)
+  useEffect(() => {
+    if (backendMode !== 'firestore' || !authUser) return;
+
+    let isFirstSnapshot = true;
+    const unsubscribe = subscribeFirestoreChapterVerses(
+      currentBook,
+      currentChapter,
+      () => teamRef.current,
+      (liveVerses) => {
+        setVerses(liveVerses);
+        setLoading(false);
+        fetchFirestoreAnalytics(currentBook, teamRef.current).then(setAnalytics).catch(() => {});
+
+        if (isFirstSnapshot) {
+          isFirstSnapshot = false;
+          if (pendingTargetVerse && liveVerses.length > 0) {
+            const cleanTarget = pendingTargetVerse.toLowerCase().replace(/\s+/g, '');
+            const idx = liveVerses.findIndex(
+              (v) =>
+                v.verse.toLowerCase().replace(/\s+/g, '') === cleanTarget ||
+                v.verse.toLowerCase().includes(cleanTarget)
+            );
+            if (idx !== -1) {
+              setCurrentVerseIndex(idx);
+              setPendingTargetVerse(null);
+              return;
+            }
+          }
+
+          const firstPendingIdx = liveVerses.findIndex(
+            (v) => isVersePendingForMember(v, authCurrentUser)
+          );
+          setCurrentVerseIndex(firstPendingIdx !== -1 ? firstPendingIdx : 0);
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [backendMode, authUser, currentBook, currentChapter]);
+
+  // CAR-02: Live real-time analytics subscription (Firestore mode only).
+  // onSnapshot fires immediately with current data and again on every write,
+  // so the Coordinator Analytics funnel & bottleneck counts update without
+  // the coordinator having to press "Refresh".
+  useEffect(() => {
+    if (backendMode !== 'firestore' || !authUser) return;
+    const unsubAnalytics = subscribeFirestoreAnalytics(
+      currentBook,
+      () => teamRef.current,
+      (liveAnalytics) => setAnalytics(liveAnalytics)
+    );
+    return () => unsubAnalytics();
+  }, [backendMode, authUser, currentBook]);
+
+  // When chapter or book changes in Google Sheets mode (skip initial mount to prevent redundant duplicate fetch)
+  useEffect(() => {
+    if (backendMode === 'firestore') return;
     if (isInitialMount.current) {
       isInitialMount.current = false;
       return;
@@ -250,19 +407,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       }
 
       // Smart Resume: automatically land on the first pending verse for the active user
-      const isVersePendingForUser = (v: VerseItem, user: TeamMember | null): boolean => {
-        if (!user || !user.role) return false;
-        const r = user.role.toLowerCase();
-        if (r.includes('tech')) return !v.confirms.tech;
-        if (r.includes('style')) return !v.confirms.style;
-        if (r.includes('ortho')) return !v.confirms.ortho;
-        if (r.includes('theo')) return !v.confirms.theo;
-        if (r.includes('comm')) return !v.confirms.comm;
-        if (r.includes('final')) return !v.confirms.final;
-        return false;
-      };
-
-      const firstPendingIdx = data.findIndex((v) => isVersePendingForUser(v, currentUser) && v.status !== 'Done');
+      const firstPendingIdx = data.findIndex((v) => isVersePendingForMember(v, currentUser));
       setCurrentVerseIndex(firstPendingIdx !== -1 ? firstPendingIdx : 0);
     }
     loadChapterVerses();
@@ -273,29 +418,56 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     setShowFloatingProgress(true);
   }, [currentBook]);
 
-  // Handle 1-Click Translation Sheet Setup Wizard (Task 4.2)
+  // Handle 1-Click Book Setup Wizard (Task 4.2 + SR-04 book switch sync)
   const handleInitBookSheet = async (bookToInit: string) => {
     setLoading(true);
     try {
+      const isSameBook = bookToInit.toLowerCase() === currentBook.toLowerCase();
+      const targetChapter = isSameBook ? currentChapter : 1;
+
+      if (getBackendMode() === 'firestore') {
+        const res = await initFirestoreBook(bookToInit, authUser?.email || 'admin');
+        if (!res.success) {
+          const msg = res.message || `Failed to initialize book "${bookToInit}".`;
+          showToast('error', msg);
+          throw new Error(msg);
+        }
+        const updatedBooks = await fetchFirestoreBooks();
+        setBooks(updatedBooks);
+        if (!isSameBook) {
+          setCurrentBook(bookToInit);
+          setCurrentChapter(1);
+        }
+        const newVerses = await fetchFirestoreVerses(bookToInit, targetChapter, team);
+        setVerses(newVerses);
+        setCurrentVerseIndex(0);
+        showToast('success', res.message || `Book "${bookToInit}" initialized!`);
+        return;
+      }
+
       const res = await initBookSheetApi(bookToInit);
       if (res.success) {
         const updatedBooks = await fetchBooks();
         setBooks(updatedBooks);
-        const newVerses = await fetchVerses(bookToInit, currentChapter);
+        if (!isSameBook) {
+          setCurrentBook(bookToInit);
+          setCurrentChapter(1);
+        }
+        const newVerses = await fetchVerses(bookToInit, targetChapter);
         setVerses(newVerses);
         setCurrentVerseIndex(0);
-        alert(res.message || `Book "${bookToInit}" initialized successfully in Google Sheets!`);
+        showToast('success', res.message || `Book "${bookToInit}" initialized successfully!`);
       } else {
-        alert(`Failed to initialize book: ${res.error || 'Unknown error'}`);
+        const msg = res.error || 'Unknown error';
+        showToast('error', `Failed to initialize book: ${msg}`);
+        throw new Error(msg);
       }
-    } catch (err) {
-      alert(`Error initializing book: ${String(err)}`);
     } finally {
       setLoading(false);
     }
   };
 
-  // Handle Save / Edit Member in Team Directory (Task 4.3)
+  // Handle Save / Edit Member in Team Directory (Task 4.3 + Scoping)
   const handleSaveMember = async (memberData: {
     name: string;
     role: string;
@@ -303,9 +475,13 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     email: string;
     active: boolean;
     roles: string[];
+    scope?: MemberScope;
     originalEmail?: string;
     originalName?: string;
   }) => {
+    if (getBackendMode() === 'firestore') {
+      return await saveFirestoreMember(memberData, authUser?.email || 'admin');
+    }
     const res = await saveMemberApi(memberData);
     if (res.success) {
       const updatedTeam = await fetchConfig();
@@ -339,34 +515,68 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
   }, [currentBook, currentChapter, currentVerseIndex, verses]);
 
   // Handle Approve Verse
-  const handleApproveVerse = async (row: number, role: ReviewerRole, comment?: string) => {
+  const handleApproveVerse = async (verseKey: string, role: ReviewerRole, comment?: string) => {
     if (!currentUser) return;
+
+    const targetVerse = verses.find((v) => getVerseKey(v) === verseKey);
+    if (targetVerse && (targetVerse.finalLocked || targetVerse.confirms?.final || targetVerse.status === 'Done')) {
+      showToast('warning', `${targetVerse.verse} is finalized and locked.`);
+      return;
+    }
+    if (targetVerse && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: targetVerse.chapter, verseNumber: targetVerse.verseNumber })) {
+      showToast('warning', `Read-only outside your assigned Book & Chapter scope (${targetVerse.verse}).`);
+      return;
+    }
 
     const approvalSig = formatApprovalSignature(comment);
     const revKey = roleToReviewKey(role);
+    const discKey = roleToDisciplineKey(role) as DisciplineKey;
+    const legacyRow = targetVerse?.row || 0;
+    const emailKey = currentUser.email ? sanitizeEmailKey(currentUser.email) : sanitizeEmailKey(currentUser.name);
 
     // Optimistic update
     setVerses((prev) =>
       prev.map((v) => {
-        if (v.row === row) {
+        if (getVerseKey(v) === verseKey) {
           const updatedReviews = { ...v.reviews };
           const formattedSig = `${currentUser.name}: ${approvalSig}`;
           const currentCell = updatedReviews[revKey] || '';
           updatedReviews[revKey] = currentCell ? `${currentCell}\n\n${formattedSig}` : formattedSig;
 
+          const updatedReviewerApprovals = { ...(v.reviewerApprovals || {}) };
+          updatedReviewerApprovals[discKey] = {
+            ...(updatedReviewerApprovals[discKey] || {}),
+            [emailKey]: {
+              status: 'Y',
+              memberName: currentUser.name,
+              email: (currentUser.email || '').toLowerCase(),
+              updatedAt: new Date().toISOString(),
+              note: comment?.trim() || undefined
+            }
+          };
+
           const updatedComments = v.comments ? [...v.comments] : [];
           updatedComments.push({
             id: `c_${Date.now()}`,
+            discipline: discKey,
             authorName: currentUser.name,
-            authorRole: currentUser.role,
+            authorEmail: currentUser.email,
+            authorRole: role,
             avatarColor: currentUser.avatarColor,
             timeAgo: 'Just now',
-            text: approvalSig,
-            isApproval: true
+            text: comment?.trim() || 'Approved',
+            isApproval: true,
+            approvalStatus: 'Y'
           });
 
-          // Live multi-member approval calculation
-          const newApprovals = computeVerseApprovals(updatedReviews, v.confirms, team);
+          const newApprovals = computeVerseApprovals(
+            updatedReviews,
+            v.confirms,
+            team,
+            updatedReviewerApprovals,
+            v.stageSnapshots,
+            { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber }
+          );
           const newConfirms: VerseConfirms = { ...v.confirms };
 
           const roleKey = role.toLowerCase() as keyof VerseApprovals;
@@ -374,43 +584,53 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
             newConfirms[roleKey as keyof VerseConfirms] = newApprovals[roleKey].isFullyApproved;
           }
 
-          // Stage status recalculation
-          let newStatus = v.status;
-          if (newConfirms.final) {
-            newStatus = 'Done';
-          } else if (newConfirms.comm) {
-            newStatus = 'Needs Final';
-          } else if (newConfirms.tech && newConfirms.style && newConfirms.ortho && newConfirms.theo) {
-            newStatus = 'Awaiting Committee';
-          } else {
-            newStatus = 'Under Review';
-          }
+          const newStatus = deriveVerseStatus(newConfirms);
 
           const updatedVerse = {
             ...v,
             confirms: newConfirms,
             status: newStatus,
             reviews: updatedReviews,
+            reviewerApprovals: updatedReviewerApprovals,
             comments: updatedComments,
             approvals: newApprovals
           };
-          updateVerseInCache(currentBook, currentChapter, updatedVerse);
+          if (getBackendMode() !== 'firestore') {
+            updateVerseInCache(currentBook, currentChapter, updatedVerse);
+          }
           return updatedVerse;
         }
         return v;
       })
     );
 
-    // Call API write-back
-    await submitReview({
-      book: currentBook,
-      row,
-      role,
-      comment,
-      confirm: 'Y',
-      userName: currentUser.name,
-      userEmail: currentUser.email
-    });
+    if (getBackendMode() === 'firestore' && targetVerse) {
+      await submitFirestoreReview({
+        book: currentBook,
+        chapter: targetVerse.chapter,
+        verseNumber: targetVerse.verseNumber,
+        row: legacyRow,
+        verseRef: targetVerse.verse,
+        oldReading: targetVerse.oldReading,
+        role,
+        comment,
+        confirm: 'Y',
+        userName: currentUser.name,
+        userEmail: currentUser.email || '',
+        team
+      });
+      fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
+    } else {
+      await submitReview({
+        book: currentBook,
+        row: legacyRow,
+        role,
+        comment,
+        confirm: 'Y',
+        userName: currentUser.name,
+        userEmail: currentUser.email
+      });
+    }
 
     // Auto-advance to next verse in Focus Mode
     if (currentVerseIndex < verses.length - 1) {
@@ -419,16 +639,27 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
   };
 
   // Handle Add Discussion Note / Review Observation (Clean Natural Deliberation)
-  const handlePostComment = async (row: number, role: ReviewerRole, comment: string) => {
+  const handlePostComment = async (verseKey: string, role: ReviewerRole, comment: string) => {
     if (!currentUser) return;
 
     const trimmed = comment.trim();
     if (!trimmed) return;
+    const targetVerse = verses.find((v) => getVerseKey(v) === verseKey);
+    if (targetVerse && (targetVerse.finalLocked || targetVerse.confirms?.final || targetVerse.status === 'Done')) {
+      showToast('warning', `${targetVerse.verse} is finalized and locked.`);
+      return;
+    }
+    if (targetVerse && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: targetVerse.chapter, verseNumber: targetVerse.verseNumber })) {
+      showToast('warning', `Read-only outside your assigned Book & Chapter scope (${targetVerse.verse}).`);
+      return;
+    }
     const revKey = roleToReviewKey(role);
+    const discKey = roleToDisciplineKey(role) as DisciplineKey;
+    const legacyRow = targetVerse?.row || 0;
 
     setVerses((prev) =>
       prev.map((v) => {
-        if (v.row === row) {
+        if (getVerseKey(v) === verseKey) {
           const updatedReviews = { ...v.reviews };
           const formattedSig = `${currentUser.name}: ${trimmed}`;
           const currentCell = updatedReviews[revKey] || '';
@@ -437,8 +668,10 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           const updatedComments = v.comments ? [...v.comments] : [];
           updatedComments.push({
             id: `c_${Date.now()}`,
+            discipline: discKey,
             authorName: currentUser.name,
-            authorRole: currentUser.role,
+            authorEmail: currentUser.email,
+            authorRole: role,
             avatarColor: currentUser.avatarColor,
             timeAgo: 'Just now',
             text: trimmed
@@ -449,50 +682,102 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
             reviews: updatedReviews,
             comments: updatedComments
           };
-          updateVerseInCache(currentBook, currentChapter, updatedVerse);
+          if (getBackendMode() !== 'firestore') {
+            updateVerseInCache(currentBook, currentChapter, updatedVerse);
+          }
           return updatedVerse;
         }
         return v;
       })
     );
 
-    await submitReview({
-      book: currentBook,
-      row,
-      role,
-      comment: trimmed,
-      confirm: 'N',
-      userName: currentUser.name,
-      userEmail: currentUser.email
-    });
+    if (getBackendMode() === 'firestore' && targetVerse) {
+      await submitFirestoreReview({
+        book: currentBook,
+        chapter: targetVerse.chapter,
+        verseNumber: targetVerse.verseNumber,
+        row: legacyRow,
+        verseRef: targetVerse.verse,
+        oldReading: targetVerse.oldReading,
+        role,
+        comment: trimmed,
+        confirm: 'N',
+        userName: currentUser.name,
+        userEmail: currentUser.email || '',
+        team
+      });
+    } else {
+      await submitReview({
+        book: currentBook,
+        row: legacyRow,
+        role,
+        comment: trimmed,
+        confirm: 'N',
+        userName: currentUser.name,
+        userEmail: currentUser.email
+      });
+    }
   };
 
-  // Handle Committee Consensus Approval (Col O & P)
-  const handleApproveConsensus = async (row: number, conclusionNotes: string) => {
+  // Handle Committee Consensus Approval
+  const handleApproveConsensus = async (verseKey: string, conclusionNotes: string) => {
     if (!currentUser) return;
 
+    const targetVerse = verses.find((v) => getVerseKey(v) === verseKey);
+    if (targetVerse && (targetVerse.finalLocked || targetVerse.confirms?.final || targetVerse.status === 'Done')) {
+      showToast('warning', `${targetVerse.verse} is finalized and locked.`);
+      return;
+    }
+    if (targetVerse && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: targetVerse.chapter, verseNumber: targetVerse.verseNumber })) {
+      showToast('warning', `Read-only outside your assigned Book & Chapter scope (${targetVerse.verse}).`);
+      return;
+    }
     const approvalSig = formatApprovalSignature(conclusionNotes);
+    const legacyRow = targetVerse?.row || 0;
+    const emailKey = currentUser.email ? sanitizeEmailKey(currentUser.email) : sanitizeEmailKey(currentUser.name);
 
     setVerses((prev) =>
       prev.map((v) => {
-        if (v.row === row) {
+        if (getVerseKey(v) === verseKey) {
           const updatedReviews = { ...v.reviews };
           const formattedSig = `${currentUser.name}: ${approvalSig}`;
           const currentCell = updatedReviews.conclusion || '';
           updatedReviews.conclusion = currentCell ? `${currentCell}\n\n${formattedSig}` : formattedSig;
 
+          const updatedReviewerApprovals = { ...(v.reviewerApprovals || {}) };
+          updatedReviewerApprovals.comm = {
+            ...(updatedReviewerApprovals.comm || {}),
+            [emailKey]: {
+              status: 'Y',
+              memberName: currentUser.name,
+              email: (currentUser.email || '').toLowerCase(),
+              updatedAt: new Date().toISOString(),
+              note: conclusionNotes?.trim() || undefined
+            }
+          };
+
           const updatedComments = v.comments ? [...v.comments] : [];
           updatedComments.push({
             id: `c_${Date.now()}`,
+            discipline: 'comm',
             authorName: currentUser.name,
-            authorRole: currentUser.role,
+            authorEmail: currentUser.email,
+            authorRole: 'Committee',
             avatarColor: currentUser.avatarColor,
             timeAgo: 'Just now',
-            text: approvalSig,
-            isApproval: true
+            text: conclusionNotes?.trim() || 'Approved',
+            isApproval: true,
+            approvalStatus: 'Y'
           });
 
-          const newApprovals = computeVerseApprovals(updatedReviews, v.confirms, team);
+          const newApprovals = computeVerseApprovals(
+            updatedReviews,
+            v.confirms,
+            team,
+            updatedReviewerApprovals,
+            v.stageSnapshots,
+            { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber }
+          );
           const newConfirms: VerseConfirms = { ...v.confirms };
           const isCommFullyApproved = newApprovals.comm?.isFullyApproved ?? true;
           newConfirms.comm = isCommFullyApproved;
@@ -502,6 +787,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
             status: isCommFullyApproved ? 'Needs Final' : 'Awaiting Committee',
             confirms: newConfirms,
             reviews: updatedReviews,
+            reviewerApprovals: updatedReviewerApprovals,
             comments: updatedComments,
             approvals: newApprovals
           };
@@ -510,27 +796,55 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       })
     );
 
-    await submitReview({
-      book: currentBook,
-      row,
-      role: 'COMM',
-      comment: conclusionNotes,
-      confirm: 'Y',
-      userName: currentUser.name,
-      userEmail: currentUser.email
-    });
+    if (getBackendMode() === 'firestore' && targetVerse) {
+      await submitFirestoreReview({
+        book: currentBook,
+        chapter: targetVerse.chapter,
+        verseNumber: targetVerse.verseNumber,
+        row: legacyRow,
+        verseRef: targetVerse.verse,
+        oldReading: targetVerse.oldReading,
+        role: 'COMM',
+        comment: conclusionNotes,
+        confirm: 'Y',
+        userName: currentUser.name,
+        userEmail: currentUser.email || '',
+        team
+      });
+      fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
+    } else {
+      await submitReview({
+        book: currentBook,
+        row: legacyRow,
+        role: 'COMM',
+        comment: conclusionNotes,
+        confirm: 'Y',
+        userName: currentUser.name,
+        userEmail: currentUser.email
+      });
+    }
   };
 
   // Handle Committee Request Re-Review / Deliberation Notes
-  const handleRequestReReview = async (row: number, notes: string) => {
+  const handleRequestReReview = async (verseKey: string, notes: string) => {
     if (!currentUser) return;
 
     const trimmed = notes.trim();
     if (!trimmed) return;
+    const targetVerse = verses.find((v) => getVerseKey(v) === verseKey);
+    if (targetVerse && (targetVerse.finalLocked || targetVerse.confirms?.final || targetVerse.status === 'Done')) {
+      showToast('warning', `${targetVerse.verse} is finalized and locked.`);
+      return;
+    }
+    if (targetVerse && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: targetVerse.chapter, verseNumber: targetVerse.verseNumber })) {
+      showToast('warning', `Read-only outside your assigned Book & Chapter scope (${targetVerse.verse}).`);
+      return;
+    }
+    const legacyRow = targetVerse?.row || 0;
 
     setVerses((prev) =>
       prev.map((v) => {
-        if (v.row === row) {
+        if (getVerseKey(v) === verseKey) {
           const updatedReviews = { ...v.reviews };
           const formattedSig = `${currentUser.name}: ${trimmed}`;
           const currentCell = updatedReviews.conclusion || '';
@@ -539,15 +853,24 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           const updatedComments = v.comments ? [...v.comments] : [];
           updatedComments.push({
             id: `c_${Date.now()}`,
+            discipline: 'comm',
             authorName: currentUser.name,
-            authorRole: currentUser.role,
+            authorEmail: currentUser.email,
+            authorRole: 'Committee',
             avatarColor: currentUser.avatarColor,
             timeAgo: 'Just now',
             text: trimmed
           });
 
           const newConfirms: VerseConfirms = { ...v.confirms, comm: false };
-          const newApprovals = computeVerseApprovals(updatedReviews, newConfirms, team);
+          const newApprovals = computeVerseApprovals(
+            updatedReviews,
+            newConfirms,
+            team,
+            v.reviewerApprovals,
+            v.stageSnapshots,
+            { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber }
+          );
 
           return {
             ...v,
@@ -562,31 +885,64 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       })
     );
 
-    await submitReview({
-      book: currentBook,
-      row,
-      role: 'COMM',
-      comment: notes,
-      confirm: 'N',
-      userName: currentUser.name,
-      userEmail: currentUser.email
-    });
+    if (getBackendMode() === 'firestore' && targetVerse) {
+      await submitFirestoreReview({
+        book: currentBook,
+        chapter: targetVerse.chapter,
+        verseNumber: targetVerse.verseNumber,
+        row: legacyRow,
+        verseRef: targetVerse.verse,
+        oldReading: targetVerse.oldReading,
+        role: 'COMM',
+        comment: notes,
+        confirm: 'N',
+        userName: currentUser.name,
+        userEmail: currentUser.email || '',
+        team
+      });
+    } else {
+      await submitReview({
+        book: currentBook,
+        row: legacyRow,
+        role: 'COMM',
+        comment: notes,
+        confirm: 'N',
+        userName: currentUser.name,
+        userEmail: currentUser.email
+      });
+    }
   };
 
-  // Handle Final Editor Sign-off (Col Q & R)
-  const handleSubmitFinal = async (row: number, finalReading: string, confirm: 'Y' | 'N') => {
+  // Handle Final Editor Sign-off
+  const handleSubmitFinal = async (verseKey: string, finalReading: string, confirm: 'Y' | 'N') => {
+    const targetVerse = verses.find((v) => getVerseKey(v) === verseKey);
+    if (targetVerse && currentUser && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: targetVerse.chapter, verseNumber: targetVerse.verseNumber })) {
+      showToast('warning', `Read-only outside your assigned Book & Chapter scope (${targetVerse.verse}).`);
+      return;
+    }
+    const legacyRow = targetVerse?.row || 0;
+
     setVerses((prev) =>
       prev.map((v) => {
-        if (v.row === row) {
+        if (getVerseKey(v) === verseKey) {
           const newConfirms: VerseConfirms = { ...v.confirms, final: confirm === 'Y' };
           const updatedReviews = { ...v.reviews, final: finalReading };
-          const newApprovals = computeVerseApprovals(updatedReviews, newConfirms, team);
+          const newApprovals = computeVerseApprovals(
+            updatedReviews,
+            newConfirms,
+            team,
+            v.reviewerApprovals,
+            v.stageSnapshots,
+            { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber }
+          );
 
           return {
             ...v,
             status: confirm === 'Y' ? 'Done' : 'Needs Final',
             confirms: newConfirms,
             reviews: updatedReviews,
+            finalReading,
+            finalLocked: confirm === 'Y',
             approvals: newApprovals
           };
         }
@@ -594,12 +950,99 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       })
     );
 
-    await submitFinal({
+    if (getBackendMode() === 'firestore' && targetVerse && currentUser) {
+      await submitFirestoreFinal({
+        book: currentBook,
+        chapter: targetVerse.chapter,
+        verseNumber: targetVerse.verseNumber,
+        row: legacyRow,
+        verseRef: targetVerse.verse,
+        oldReading: targetVerse.oldReading,
+        finalReading,
+        confirm,
+        userName: currentUser.name,
+        userEmail: currentUser.email || ''
+      });
+      fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
+    } else {
+      await submitFinal({
+        book: currentBook,
+        row: legacyRow,
+        finalReading,
+        confirm
+      });
+    }
+  };
+
+  // Admin: Soft-delete comment / revoke erroneous approval in Firestore
+  const handleDeleteComment = async (verse: VerseItem, comment: CommentItem) => {
+    if (getBackendMode() !== 'firestore') {
+      showToast('info', 'Comment deletion is available when running on Cloud Firestore.');
+      return;
+    }
+    const adminEmail = authUser?.email || currentUser?.email || '';
+    const revokeDiscipline = comment.isApproval && comment.discipline && comment.discipline !== 'final'
+      ? comment.discipline
+      : undefined;
+
+    const res = await softDeleteFirestoreComment({
       book: currentBook,
-      row,
-      finalReading,
-      confirm
+      chapter: verse.chapter,
+      verseNumber: verse.verseNumber,
+      commentId: comment.id,
+      adminEmail,
+      revokeDiscipline,
+      revokeAuthorEmail: revokeDiscipline ? comment.authorEmail : undefined,
+      team
     });
+
+    if (res.success) {
+      showToast('success', revokeDiscipline ? 'Entry deleted and approval revoked.' : 'Comment deleted.');
+      const refreshed = await fetchFirestoreVerses(currentBook, currentChapter, team);
+      setVerses(refreshed);
+    } else {
+      showToast('error', res.error || 'Failed to delete comment.');
+    }
+  };
+
+  // Admin: Unlock a finalized verse so Final Editor / team can revise it
+  const handleUnlockVerse = async (verse: VerseItem) => {
+    if (!hasAdminAccess || !currentUser) return;
+    const verseKey = getVerseKey(verse);
+
+    if (getBackendMode() === 'firestore') {
+      const adminEmail = authUser?.email || currentUser.email || '';
+      const res = await unlockFirestoreFinalVerse({
+        book: currentBook,
+        chapter: verse.chapter,
+        verseNumber: verse.verseNumber,
+        verseRef: verse.verse,
+        adminEmail
+      });
+      if (!res.success) {
+        showToast('error', res.error || 'Failed to unlock verse.');
+        return;
+      }
+      setVerses((prev) =>
+        prev.map((v) => {
+          if (getVerseKey(v) !== verseKey) return v;
+          const newConfirms: VerseConfirms = { ...v.confirms, final: false };
+          const nextSnapshots = { ...(v.stageSnapshots || {}) };
+          delete nextSnapshots.final;
+          return {
+            ...v,
+            confirms: newConfirms,
+            finalLocked: false,
+            stageSnapshots: nextSnapshots,
+            status: res.newStatus || deriveVerseStatus(newConfirms)
+          };
+        })
+      );
+      showToast('success', `${verse.verse} unlocked for editing.`);
+    } else {
+      await handleSubmitFinal(verseKey, verse.finalReading || verse.reviews?.final || '', 'N');
+      showToast('success', `${verse.verse} unlocked for editing.`);
+    }
   };
 
   // Handle Drafter Batch Import
@@ -608,7 +1051,10 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       const updated = [...prev];
       for (const iv of importedVerses) {
         const idx = updated.findIndex(
-          (v) => (iv.existingRow && v.row === iv.existingRow) || v.verse === iv.verse
+          (v) =>
+            (iv.chapter && iv.verseNumber && v.chapter === iv.chapter && v.verseNumber === iv.verseNumber) ||
+            (iv.existingRow && v.row === iv.existingRow) ||
+            v.verse === iv.verse
         );
         if (idx !== -1) {
           updated[idx] = {
@@ -619,6 +1065,8 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
             drafterCmt: iv.drafterCmt,
             drafterCmtHtml: iv.drafterCmtHtml,
             wordPairs: iv.wordPairs || updated[idx].wordPairs,
+            isMissingDraft: false,
+            isReferenceOnly: false,
             confirms: { ...updated[idx].confirms, drafter: true },
             status: updated[idx].status === 'Not Started' ? 'Awaiting Review' : updated[idx].status
           };
@@ -666,45 +1114,55 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       return updated;
     });
 
-    await importVersesApi({
-      book: currentBook,
-      verses: importedVerses.map((iv) => ({
-        row: iv.existingRow,
-        verse: iv.verse,
-        oldReading: iv.oldReading,
-        oldReadingSection: iv.oldReadingSection,
-        proposed: iv.proposed,
-        proposedSection: iv.proposedSection,
-        drafterCmt: iv.drafterCmt,
-        drafterCmtSection: iv.drafterCmtSection
-      }))
-    });
-
-    fetchAnalytics(currentBook).then(setAnalytics).catch(() => {});
+    if (getBackendMode() === 'firestore') {
+      await importVersesToFirestore({
+        book: currentBook,
+        verses: importedVerses,
+        importerName: currentUser?.name || 'Drafter',
+        importerEmail: currentUser?.email || authUser?.email || ''
+      });
+      fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
+    } else {
+      await importVersesApi({
+        book: currentBook,
+        verses: importedVerses.map((iv) => ({
+          row: iv.existingRow,
+          verse: iv.verse,
+          oldReading: iv.oldReading,
+          oldReadingSection: iv.oldReadingSection,
+          proposed: iv.proposed,
+          proposedSection: iv.proposedSection,
+          drafterCmt: iv.drafterCmt,
+          drafterCmtSection: iv.drafterCmtSection
+        }))
+      });
+      fetchAnalytics(currentBook).then(setAnalytics).catch(() => {});
+    }
   };
 
   const currentVerse = verses[currentVerseIndex] || verses[0];
 
-  // Count pending verses for active reviewer
-  const pendingCount = verses.filter((v) => {
-    if (!currentUser) return false;
-    const r = currentUser.role.toLowerCase();
-    if (r.includes('tech')) return !v.confirms.tech;
-    if (r.includes('style')) return !v.confirms.style;
-    if (r.includes('ortho')) return !v.confirms.ortho;
-    if (r.includes('theo')) return !v.confirms.theo;
-    if (r.includes('comm')) return !v.confirms.comm;
-    if (r.includes('final')) return !v.confirms.final;
-    return false;
-  }).length;
+  // Count pending verses for active reviewer (excluding undrafted & out-of-scope slots)
+  const pendingCount = verses.filter((v) => isVersePendingForMember(v, currentUser)).length;
 
   const committeePendingCount = verses.filter(
-    (v) => v.status === 'Awaiting Committee' || (!v.confirms.comm && v.confirms.tech && v.confirms.style && v.confirms.ortho && v.confirms.theo)
+    (v) => hasDrafterProposal(v) && (v.status === 'Awaiting Committee' || (!v.confirms.comm && v.confirms.tech && v.confirms.style && v.confirms.ortho && v.confirms.theo))
   ).length;
 
   const finalPendingCount = verses.filter(
-    (v) => v.status === 'Needs Final' || (!v.confirms.final && v.confirms.comm)
+    (v) => hasDrafterProposal(v) && (v.status === 'Needs Final' || (!v.confirms.final && v.confirms.comm))
   ).length;
+
+  // Scope analytics strictly to the currently open book so switching books never shows stale numbers
+  const activeBookAnalytics =
+    analytics && analytics.book.toLowerCase() === currentBook.toLowerCase()
+      ? analytics
+      : null;
+  const activeBookCompletedVerses = activeBookAnalytics
+    ? activeBookAnalytics.completed
+    : verses.filter((v) => v.status === 'Done').length;
+  const activeBookTotalVerses =
+    activeBookAnalytics?.total || getBookTotalVerses(currentBook);
 
   if (!authUser) {
     return (
@@ -753,11 +1211,13 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         onOpenHelp={() => setShowHelp(true)}
         onOpenAssistant={() => setShowAssistant(true)}
         isLiveConnected={isLiveConnected}
-        onOpenConnection={() => setShowConnectionModal(true)}
-        onOpenTeamModal={() => handleNavigateToSettings('team')}
-        onOpenSettings={handleNavigateToSettings}
-        totalVerses={analytics?.total || getBookTotalVerses(currentBook)}
+        onOpenTeamModal={canView('settings') ? () => handleNavigateToSettings('team') : undefined}
+        onOpenSettings={canView('settings') ? handleNavigateToSettings : undefined}
+        totalVerses={activeBookTotalVerses}
         isSuperAdmin={isSuperAdmin}
+        previewRoleMode={previewRoleMode}
+        onTogglePreviewRole={setPreviewRoleMode}
+        backendMode={backendMode}
         onSignOut={signOut}
         availableRoles={availableRoles}
         onChangeRole={(newRole) => {
@@ -777,10 +1237,10 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           team={team}
           currentUser={currentUser || undefined}
           currentBook={currentBook}
-          completedVerses={analytics !== null ? analytics.completed : verses.filter((v) => v.status === 'Done').length}
-          totalVerses={analytics?.total && analytics.book === currentBook ? analytics.total : getBookTotalVerses(currentBook)}
+          completedVerses={activeBookCompletedVerses}
+          totalVerses={activeBookTotalVerses}
           onOpenHelp={() => setShowHelp(true)}
-          onOpenTeamModal={() => handleNavigateToSettings('team')}
+          onOpenTeamModal={canView('settings') ? () => handleNavigateToSettings('team') : undefined}
           onToggleFloatingProgress={() => setShowFloatingProgress((v) => !v)}
           bgTheme={bgTheme}
           onSelectBgTheme={setBgTheme}
@@ -791,29 +1251,35 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         {/* Main Content Area in Full-Width Viewport Aligned to Browser Edge */}
         <div className="main-viewport">
           <main className={`main-content ${activeTab === 'security' ? 'main-content--wide' : ''}`}>
-          {/* Mobile responsive tabs */}
+          {/* Mobile / Tablet responsive tabs (RBAC-Gated) */}
           <div className="mobile-tabs">
-            <button
-              type="button"
-              className={activeTab === 'focus' ? 'active' : ''}
-              onClick={() => setActiveTab('focus')}
-            >
-              <Eye size={16} /> Focus
-            </button>
-            <button
-              type="button"
-              className={activeTab === 'settings' || activeTab === 'drafter' ? 'active' : ''}
-              onClick={() => setActiveTab('settings')}
-            >
-              <Sliders size={16} /> Settings
-            </button>
-            <button
-              type="button"
-              className={activeTab === 'analytics' ? 'active' : ''}
-              onClick={() => setActiveTab('analytics')}
-            >
-              <BarChart3 size={16} /> Analytics
-            </button>
+            {canView('focus') && (
+              <button
+                type="button"
+                className={activeTab === 'focus' ? 'active' : ''}
+                onClick={() => setActiveTab('focus')}
+              >
+                <Eye size={16} /> Focus
+              </button>
+            )}
+            {canView('settings') && (
+              <button
+                type="button"
+                className={activeTab === 'settings' || activeTab === 'drafter' ? 'active' : ''}
+                onClick={() => setActiveTab('settings')}
+              >
+                <Sliders size={16} /> Settings
+              </button>
+            )}
+            {canView('analytics') && (
+              <button
+                type="button"
+                className={activeTab === 'analytics' ? 'active' : ''}
+                onClick={() => setActiveTab('analytics')}
+              >
+                <BarChart3 size={16} /> Analytics
+              </button>
+            )}
           </div>
 
           {activeTab === 'focus' && currentVerse && (
@@ -826,8 +1292,8 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 currentBook={currentBook}
                 currentUser={currentUser}
                 team={team}
-                bookCompletedCount={analytics !== null && analytics.book === currentBook ? analytics.completed : verses.filter((v) => v.status === 'Done').length}
-                bookTotalCount={analytics?.total && analytics.book === currentBook ? analytics.total : getBookTotalVerses(currentBook)}
+                bookCompletedCount={activeBookCompletedVerses}
+                bookTotalCount={activeBookTotalVerses}
                 onNextVerse={() => {
                   if (currentVerseIndex < verses.length - 1) {
                     setCurrentVerseIndex((idx) => idx + 1);
@@ -844,42 +1310,12 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 onOpenWhatsApp={(v) => setWhatsAppVerse(v)}
                 onNavigateTab={setActiveTab}
                 onApproveConsensus={handleApproveConsensus}
-                onSubmitFinal={(row, finalReading) => handleSubmitFinal(row, finalReading, 'Y')}
+                onSubmitFinal={(verseKey, finalReading) => handleSubmitFinal(verseKey, finalReading, 'Y')}
                 onSelectUserRole={(newRole) => {
                   setCurrentUser((u) => u ? { ...u, role: newRole } : null);
                 }}
-              />
-            ) : isTablet ? (
-              <TabletFocusView
-                verse={currentVerse}
-                currentIndex={currentVerseIndex}
-                totalInChapter={verses.length}
-                allChapterVerses={verses}
-                currentBook={currentBook}
-                currentUser={currentUser}
-                team={team}
-                bookCompletedCount={analytics !== null && analytics.book === currentBook ? analytics.completed : verses.filter((v) => v.status === 'Done').length}
-                bookTotalCount={analytics?.total && analytics.book === currentBook ? analytics.total : getBookTotalVerses(currentBook)}
-                onNextVerse={() => {
-                  if (currentVerseIndex < verses.length - 1) {
-                    setCurrentVerseIndex((idx) => idx + 1);
-                  }
-                }}
-                onPrevVerse={() => {
-                  if (currentVerseIndex > 0) {
-                    setCurrentVerseIndex((idx) => idx - 1);
-                  }
-                }}
-                onSelectVerseIndex={(idx) => setCurrentVerseIndex(idx)}
-                onApproveVerse={handleApproveVerse}
-                onAddComment={handlePostComment}
-                onOpenWhatsApp={(v) => setWhatsAppVerse(v)}
-                onNavigateTab={setActiveTab}
-                onApproveConsensus={handleApproveConsensus}
-                onSubmitFinal={(row, finalReading) => handleSubmitFinal(row, finalReading, 'Y')}
-                onSelectUserRole={(newRole) => {
-                  setCurrentUser((u) => u ? { ...u, role: newRole } : null);
-                }}
+                onDeleteComment={handleDeleteComment}
+                onUnlockVerse={hasAdminAccess ? handleUnlockVerse : undefined}
               />
             ) : (
               <FocusModeCard
@@ -890,8 +1326,8 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 currentBook={currentBook}
                 currentUser={currentUser}
                 team={team}
-                bookCompletedCount={analytics !== null && analytics.book === currentBook ? analytics.completed : verses.filter((v) => v.status === 'Done').length}
-                bookTotalCount={analytics?.total && analytics.book === currentBook ? analytics.total : getBookTotalVerses(currentBook)}
+                bookCompletedCount={activeBookCompletedVerses}
+                bookTotalCount={activeBookTotalVerses}
                 onNextVerse={() => {
                   if (currentVerseIndex < verses.length - 1) {
                     setCurrentVerseIndex((idx) => idx + 1);
@@ -914,9 +1350,11 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 }}
                 onApproveConsensus={handleApproveConsensus}
                 onRequestReReview={handleRequestReReview}
-                onSubmitFinal={(row, finalReading) => handleSubmitFinal(row, finalReading, 'Y')}
+                onSubmitFinal={(verseKey, finalReading) => handleSubmitFinal(verseKey, finalReading, 'Y')}
                 onOpenPicker={() => setShowBookModal(true)}
                 onInitBook={handleInitBookSheet}
+                onDeleteComment={handleDeleteComment}
+                onUnlockVerse={hasAdminAccess ? handleUnlockVerse : undefined}
               />
             )
           )}
@@ -938,7 +1376,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
               currentBook={currentBook}
               team={team}
               currentUser={currentUser}
-              onSubmitFinal={(row, finalReading) => handleSubmitFinal(row, finalReading, 'Y')}
+              onSubmitFinal={(verseKey, finalReading) => handleSubmitFinal(verseKey, finalReading, 'Y')}
             />
           )}
 
@@ -950,6 +1388,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 team={team}
                 verses={verses}
                 currentChapter={currentChapter}
+                completedVerses={activeBookCompletedVerses}
                 initialSubTab={settingsSubTab}
                 onSaveMember={handleSaveMember}
                 onSyncProtections={handleSyncProtections}
@@ -967,6 +1406,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 team={team}
                 verses={verses}
                 currentChapter={currentChapter}
+                completedVerses={activeBookCompletedVerses}
                 initialSubTab={settingsSubTab}
                 onSaveMember={handleSaveMember}
                 onSyncProtections={handleSyncProtections}
@@ -984,6 +1424,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 team={team}
                 verses={verses}
                 currentChapter={currentChapter}
+                completedVerses={activeBookCompletedVerses}
                 initialSubTab={settingsSubTab}
                 onSaveMember={handleSaveMember}
                 onSyncProtections={handleSyncProtections}
@@ -997,10 +1438,10 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
             )
           )}
 
-          {activeTab === 'analytics' && analytics && (
+          {activeTab === 'analytics' && activeBookAnalytics && (
             isMobile ? (
               <MobileAnalyticsView
-                analytics={analytics}
+                analytics={activeBookAnalytics}
                 currentBook={currentBook}
                 team={team}
                 availableBooks={books}
@@ -1012,7 +1453,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
               />
             ) : isTablet ? (
               <TabletAnalyticsView
-                analytics={analytics}
+                analytics={activeBookAnalytics}
                 currentBook={currentBook}
                 team={team}
                 availableBooks={books}
@@ -1024,7 +1465,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
               />
             ) : (
               <AnalyticsView
-                analytics={analytics}
+                analytics={activeBookAnalytics}
                 currentBook={currentBook}
                 team={team}
                 availableBooks={books}
@@ -1056,15 +1497,15 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         currentBook={currentBook}
         currentUser={currentUser || undefined}
         team={team}
-        completedVerses={analytics !== null && analytics.book === currentBook ? analytics.completed : verses.filter((v) => v.status === 'Done').length}
-        totalVerses={analytics?.total && analytics.book === currentBook ? analytics.total : getBookTotalVerses(currentBook)}
+        completedVerses={activeBookCompletedVerses}
+        totalVerses={activeBookTotalVerses}
         bgTheme={bgTheme}
         onSelectBgTheme={setBgTheme}
         onOpenBookModal={() => setShowBookModal(true)}
         onOpenHelp={() => setShowHelp(true)}
         onOpenAssistant={() => setShowAssistant(true)}
         onToggleFloatingProgress={() => setShowFloatingProgress((v) => !v)}
-        onOpenTeamModal={() => handleNavigateToSettings('team')}
+        onOpenTeamModal={canView('settings') ? () => handleNavigateToSettings('team') : undefined}
       />
 
       {/* WhatsApp Modal */}
@@ -1108,6 +1549,11 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         currentBook={currentBook}
         currentChapter={currentChapter}
         onSelect={(b, c) => {
+          if (b.toLowerCase() !== currentBook.toLowerCase()) {
+            setVerses([]);
+            setAnalytics(null);
+            setCurrentVerseIndex(0);
+          }
           setCurrentBook(b);
           setCurrentChapter(c);
         }}
@@ -1126,8 +1572,8 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       {/* Floating Book Progress Card with Blast Entrance & 6s Auto-Close */}
       <FloatingBookProgress
         book={currentBook}
-        completedVerses={analytics !== null ? analytics.completed : verses.filter((v) => v.status === 'Done').length}
-        totalVerses={analytics?.total && analytics.book === currentBook ? analytics.total : getBookTotalVerses(currentBook)}
+        completedVerses={activeBookCompletedVerses}
+        totalVerses={activeBookTotalVerses}
         isOpen={showFloatingProgress}
         onClose={() => setShowFloatingProgress(false)}
       />
@@ -1137,6 +1583,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
 
 export const App: React.FC = () => {
   const [syncedTeam, setSyncedTeam] = useState<TeamMember[]>(() => {
+    if (getBackendMode() === 'firestore') return [];
     const bundle = getCachedInitialBundle('Romans', 1);
     return bundle?.team || [];
   });

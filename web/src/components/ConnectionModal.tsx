@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Database, CheckCircle2, AlertCircle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { getAppsScriptUrl, setAppsScriptUrl, testConnection, syncProtectionsApi } from '../services/api';
+import { getBackendMode } from '../services/firestoreService';
 
 interface ConnectionModalProps {
   onClose: () => void;
@@ -12,6 +13,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({ onClose, onCon
   const [testing, setTesting] = useState<boolean>(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
   const [syncingProtections, setSyncingProtections] = useState<boolean>(false);
+  const isFirestoreMode = getBackendMode() === 'firestore';
 
   const handleSyncProtections = async () => {
     setSyncingProtections(true);
@@ -55,10 +57,15 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({ onClose, onCon
     }
   };
 
-  const handleUseDemo = () => {
+  const handleClearUrl = () => {
     setAppsScriptUrl('');
     setUrl('');
-    setTestResult({ success: true, message: 'Switched back to Demo Mode (Sample Data)' });
+    setTestResult({
+      success: true,
+      message: isFirestoreMode
+        ? 'Cleared legacy Sheets URL — workspace remains connected via Cloud Firestore.'
+        : 'Cleared Sheets API URL — switched to offline local cache.'
+    });
     setTimeout(() => {
       onConnected();
       onClose();
@@ -139,11 +146,18 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({ onClose, onCon
                 Target Endpoint Configured
               </span>
             </>
+          ) : isFirestoreMode ? (
+            <>
+              <CheckCircle2 size={16} color="#34d399" />
+              <span style={{ fontSize: '0.8125rem', color: '#34d399', fontWeight: 600 }}>
+                Cloud Firestore Active (Legacy Sheets URL Optional)
+              </span>
+            </>
           ) : (
             <>
               <AlertCircle size={16} color="#fbbf24" />
               <span style={{ fontSize: '0.8125rem', color: '#fbbf24', fontWeight: 600 }}>
-                Currently in Demo Mode (Local Sample Data)
+                Offline Local Cache (No Sheets URL Set)
               </span>
             </>
           )}
@@ -215,30 +229,33 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({ onClose, onCon
             <span>{testing ? 'Testing Connection...' : 'Connect & Fetch Live Data'}</span>
           </button>
 
-          <button
-            onClick={handleSyncProtections}
-            disabled={syncingProtections}
-            style={{
-              padding: '0.625rem 1rem',
-              backgroundColor: '#ecfdf5',
-              color: '#065f46',
-              borderRadius: '0.375rem',
-              border: '1px solid #a7f3d0',
-              fontSize: '0.8125rem',
-              fontWeight: 600,
-              cursor: syncingProtections ? 'wait' : 'pointer',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '0.375rem'
-            }}
-            title="Re-sync native Google Sheets column edit protections based on active members in ⚙ Config"
-          >
-            <ShieldCheck size={14} color="#059669" />
-            <span>{syncingProtections ? 'Syncing...' : 'Sync Protections'}</span>
-          </button>
+          {!isFirestoreMode && (
+            <button
+              onClick={handleSyncProtections}
+              disabled={syncingProtections}
+              style={{
+                padding: '0.625rem 1rem',
+                backgroundColor: '#ecfdf5',
+                color: '#065f46',
+                borderRadius: '0.375rem',
+                border: '1px solid #a7f3d0',
+                fontSize: '0.8125rem',
+                fontWeight: 600,
+                cursor: syncingProtections ? 'wait' : 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.375rem'
+              }}
+              title="Re-sync native Google Sheets column edit protections based on active members in Sheets config"
+            >
+              <ShieldCheck size={14} color="#059669" />
+              <span>{syncingProtections ? 'Syncing...' : 'Sync Protections'}</span>
+            </button>
+          )}
 
           <button
-            onClick={handleUseDemo}
+            onClick={handleClearUrl}
+            disabled={!url}
             style={{
               padding: '0.625rem 1rem',
               backgroundColor: 'var(--theme-box-bg, #f1f5f9)',
@@ -247,10 +264,11 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({ onClose, onCon
               border: '1px solid var(--theme-border, #cbd5e1)',
               fontSize: '0.8125rem',
               fontWeight: 600,
-              cursor: 'pointer'
+              cursor: !url ? 'not-allowed' : 'pointer',
+              opacity: !url ? 0.55 : 1
             }}
           >
-            Reset to Demo
+            Clear Saved URL
           </button>
         </div>
 

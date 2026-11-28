@@ -16,6 +16,7 @@ import { parseDrafterComments } from '../utils/drafterParser';
 import { SAMPLE_TEAM } from '../data/sampleData';
 import { getVerseKjvStrongsWords } from '../services/kjvStrongsService';
 import type { KjvPhraseWord } from '../services/kjvStrongsService';
+import { isVerseMissingDraft } from '../utils/verseKey';
 
 interface SmartAssistantDrawerProps {
   isOpen: boolean;
@@ -186,8 +187,16 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
       return {
         title: 'Reference & Study Mode',
         statusType: 'blue',
-        summary: `Authentic Canonical KJV, Greek Textus Receptus, and Berean Interlinear are available for study. Translation worksheet setup in Google Sheets is pending for ${currentBook}.`,
-        nextStep: `Once the coordinator creates a worksheet for ${currentBook} in Google Sheets, drafters and reviewers will be able to submit translations and reviews.`
+        summary: `Authentic Canonical KJV, Greek Textus Receptus, and Berean Interlinear are available for study. Translation workspace setup is pending for ${currentBook}.`,
+        nextStep: `Once the coordinator initializes ${currentBook} (via Settings → Book Setup), drafters and reviewers will be able to submit translations and reviews.`
+      };
+    }
+    if (isVerseMissingDraft(verse)) {
+      return {
+        title: 'Pending Drafter Upload',
+        statusType: 'amber',
+        summary: `${verse.verse} has not been uploaded by the drafter yet. Canonical KJV and Greek study references are shown in this verse slot so neighboring verses never shift out of order.`,
+        nextStep: `Upload or enter the drafter's Kannada translation for ${verse.verse} to unlock discipline reviews, committee consensus, and final sign-off.`
       };
     }
     if (verse.status === 'Done' || verse.confirms.final) {
@@ -195,7 +204,7 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
         title: 'Verse Finalized & Locked',
         statusType: 'success',
         summary: 'This verse has completed all review stages, committee consensus, and final editorial sign-off.',
-        nextStep: 'No action needed. Row is permanently protected in Google Sheets.'
+        nextStep: 'No action needed. This verse is finalized and locked against further edits.'
       };
     }
     if (verse.confirms.comm) {
@@ -725,7 +734,7 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
                     lineHeight: 1.65
                   }}
                 >
-                  {verse.oldReading || 'Old Kannada Reading not loaded in sheet.'}
+                  {verse.oldReading || 'Old Kannada Reading not loaded yet.'}
                 </p>
               </div>
 

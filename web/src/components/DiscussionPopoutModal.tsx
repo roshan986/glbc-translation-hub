@@ -35,13 +35,14 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
   comments,
   currentUser,
   activeRole,
-  commentText,
+  commentText = '',
   onCommentChange,
   onSendComment,
   isSubmitting,
   isFinalized,
   isAssigned = true
 }) => {
+  const safeCommentText = commentText || '';
   const [searchQuery, setSearchQuery] = useState<string>('');
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -347,7 +348,7 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
                               gap: '0.2rem'
                             }}
                           >
-                            <CheckCircle2 size={10} /> Approved
+                            <CheckCircle2 size={10} /> Approved (Y)
                           </span>
                         )}
                         <time style={{ color: 'var(--theme-text-muted, #94a3b8)' }}>{cmt.timeAgo}</time>
@@ -392,8 +393,27 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
         </div>
 
         {/* Modal Composer (Bottom) */}
-        {!isFinalized && currentUser && (
-          isAssigned ? (
+        {isFinalized ? (
+          <div
+            style={{
+              padding: '0.875rem 1.25rem',
+              borderTop: '1px solid var(--theme-border)',
+              backgroundColor: 'var(--theme-box-bg)',
+              fontSize: '0.75rem',
+              color: 'var(--theme-text-muted)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.45rem'
+            }}
+          >
+            <Lock size={14} color="#10b981" />
+            <span>
+              <b>Finalized &amp; Locked:</b> {verseRef} is published. All reviews and deliberation comments are locked.
+            </span>
+          </div>
+        ) : (
+          currentUser && (
+            isAssigned ? (
             <div
               style={{
                 padding: '1rem 1.25rem',
@@ -415,12 +435,12 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
                 <textarea
                   ref={textareaRef}
                   rows={2}
-                  value={commentText}
+                  value={safeCommentText}
                   onChange={(e) => onCommentChange(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                       e.preventDefault();
-                      if (commentText.trim() && !isSubmitting) {
+                      if (safeCommentText.trim() && !isSubmitting) {
                         onSendComment();
                       }
                     }
@@ -439,15 +459,15 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
                 />
                 <button
                   type="button"
-                  disabled={!commentText.trim() || isSubmitting}
+                  disabled={!safeCommentText.trim() || isSubmitting}
                   onClick={onSendComment}
                   style={{
                     padding: '0.5rem 0.875rem',
                     borderRadius: '0.5rem',
-                    backgroundColor: commentText.trim() && !isSubmitting ? '#4f46e5' : 'var(--theme-border)',
+                    backgroundColor: safeCommentText.trim() && !isSubmitting ? '#4f46e5' : 'var(--theme-border)',
                     color: '#ffffff',
                     border: 'none',
-                    cursor: commentText.trim() && !isSubmitting ? 'pointer' : 'not-allowed',
+                    cursor: safeCommentText.trim() && !isSubmitting ? 'pointer' : 'not-allowed',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '0.35rem',
@@ -494,7 +514,7 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
               </span>
             </div>
           )
-        )}
+        ))}
       </div>
     </div>
   );

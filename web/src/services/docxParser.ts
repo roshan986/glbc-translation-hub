@@ -119,11 +119,19 @@ function parseParagraph(pEl: Element): ParsedBlock {
       const hlEl = rPr.getElementsByTagName('w:highlight')[0];
       if (hlEl) {
         const hVal = hlEl.getAttribute('w:val');
-        if (hVal && HIGHLIGHT_COLOR_MAP[hVal]) {
+        if (hVal && hVal !== 'none' && HIGHLIGHT_COLOR_MAP[hVal]) {
           highlight = HIGHLIGHT_COLOR_MAP[hVal];
-          // Highlight colors map to bold colored text as per Google Sheets rules
-          isBold = true;
-          color = highlight;
+        }
+      }
+
+      // Also support Word background shading (<w:shd w:fill="...">) used by Google Docs / Word exports
+      if (!highlight) {
+        const shdEl = rPr.getElementsByTagName('w:shd')[0];
+        if (shdEl) {
+          const fill = (shdEl.getAttribute('w:fill') || '').toLowerCase();
+          if (fill && fill !== 'auto' && fill !== 'ffffff' && fill !== 'none') {
+            highlight = fill.startsWith('#') ? fill : `#${fill}`;
+          }
         }
       }
     }
@@ -131,9 +139,10 @@ function parseParagraph(pEl: Element): ParsedBlock {
     runs.push({ text: runText, isBold, isItalic, color, highlight });
     fullText += runText;
 
-    // Build HTML representation
+    // Build 1:1 HTML representation keeping font color AND background highlight distinct
     let spanStyle = '';
     if (color) spanStyle += `color: ${color};`;
+    if (highlight) spanStyle += `background-color: ${highlight}; color: ${color || '#111827'}; padding: 0 2px; border-radius: 2px;`;
     if (isBold) spanStyle += 'font-weight: 700;';
     if (isItalic) spanStyle += 'font-style: italic;';
 
@@ -312,6 +321,7 @@ export function groupBlocksIntoVerses(
               targetRuns.push({
                 text: needed,
                 color: r.color || null,
+                highlight: r.highlight || null,
                 bold: r.isBold || false,
                 italic: r.isItalic || false
               });
@@ -320,6 +330,7 @@ export function groupBlocksIntoVerses(
             targetRuns.push({
               text: r.text,
               color: r.color || null,
+              highlight: r.highlight || null,
               bold: r.isBold || false,
               italic: r.isItalic || false
             });
@@ -404,6 +415,7 @@ export function groupBlocksIntoVerses(
                 drafterCmtRuns.push({
                   text: cr.text,
                   color: cr.color || null,
+                  highlight: cr.highlight || null,
                   bold: cr.isBold || false,
                   italic: cr.isItalic || false
                 });

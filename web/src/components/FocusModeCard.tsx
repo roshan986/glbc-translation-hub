@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   Users,
   Lock,
+  Unlock,
   FileUp,
   Sliders,
   Palette,
@@ -26,13 +27,16 @@ import {
   Maximize2,
   Clock,
   Calendar,
-  AlertTriangle
+  AlertTriangle,
+  Trash2
 } from 'lucide-react';
 import type { VerseItem, TeamMember, ReviewerRole, CommentItem } from '../types';
 import type { ActiveTab } from './Sidebar';
-import { parseDrafterComments } from '../utils/drafterParser';
+import { parseDrafterComments, trimReadingHtml, trimReadingText } from '../utils/drafterParser';
 import { getKjvVerse, getBookTotalVerses } from '../services/kjvService';
-import { computeVerseApprovals } from '../utils/approvalEngine';
+import { computeVerseApprovals, getRoleConfirmInfo as getSharedRoleConfirmInfo, isMemberScopedToVerse } from '../utils/approvalEngine';
+import { matchesCommentDiscipline } from '../utils/commentSync';
+import { getVerseKey, hasDrafterProposal, isVerseMissingDraft, getStatusBadgeColor } from '../utils/verseKey';
 import { getSmartInitials, getRoleAvatarColor, isCommentByCurrentUser } from '../utils/userUtils';
 import { calculatePacingStats } from '../utils/pacingEngine';
 import { showToast } from '../utils/toast';
@@ -53,33 +57,21 @@ interface FocusModeCardProps {
   onNextVerse: () => void;
   onPrevVerse: () => void;
   onSelectVerseIndex: (index: number) => void;
-  onApproveVerse: (row: number, role: ReviewerRole, comment?: string) => void;
-  onAddComment?: (row: number, role: ReviewerRole, comment: string) => void;
-  onRequestEdit?: (row: number, role: ReviewerRole, comment: string) => void;
+  onApproveVerse: (verseKey: string, role: ReviewerRole, comment?: string) => void;
+  onAddComment?: (verseKey: string, role: ReviewerRole, comment: string) => void;
+  onRequestEdit?: (verseKey: string, role: ReviewerRole, comment: string) => void;
   onOpenWhatsApp: (verse: VerseItem) => void;
   onOpenShortcuts: () => void;
   onNavigateTab?: (tab: ActiveTab) => void;
   onSelectUserRole?: (role: string) => void;
-  onApproveConsensus?: (row: number, conclusionNotes: string) => Promise<void>;
-  onRequestReReview?: (row: number, notes: string) => Promise<void>;
-  onSubmitFinal?: (row: number, finalReading: string) => Promise<void>;
+  onApproveConsensus?: (verseKey: string, conclusionNotes: string) => Promise<void>;
+  onRequestReReview?: (verseKey: string, notes: string) => Promise<void>;
+  onSubmitFinal?: (verseKey: string, finalReading: string) => Promise<void>;
   onOpenPicker?: () => void;
   onInitBook?: (bookName: string) => Promise<void>;
+  onDeleteComment?: (verse: VerseItem, comment: CommentItem) => Promise<void>;
+  onUnlockVerse?: (verse: VerseItem) => Promise<void>;
 }
-
-// Clean trailing empty breaks, whitespace, and empty spans from imported sheet text
-const trimReadingHtml = (html?: string): string => {
-  if (!html) return '';
-  return html
-    .replace(/(?:<br\s*\/?>|\s|&nbsp;|<span[^>]*>\s*<\/span>)+$/gi, '')
-    .replace(/^(?:<br\s*\/?>|\s|&nbsp;)+/gi, '')
-    .trim();
-};
-
-const trimReadingText = (text?: string): string => {
-  if (!text) return '';
-  return text.replace(/(?:\r\n|\r|\n|\s)+$/g, '').trim();
-};
 
 export const FocusModeCard: React.FC<FocusModeCardProps> = ({
   verse,
@@ -105,15 +97,19 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
   onRequestReReview: _onRequestReReview,
   onSubmitFinal,
   onOpenPicker,
-  onInitBook: _onInitBook
+  onInitBook: _onInitBook,
+  onDeleteComment,
+  onUnlockVerse
 }) => {
-  const { canEdit } = useAuth();
+  const { canEdit, hasAdminAccess } = useAuth();
   const isFocusEditable = canEdit('focus');
   const [fontSize, setFontSize] = useState<number>(16);
   const [showNotes, setShowNotes] = useState<boolean>(true);
   const [commentText, setCommentText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [confirmUnlock, setConfirmUnlock] = useState<boolean>(false);
+  const [isUnlocking, setIsUnlocking] = useState<boolean>(false);
   const [showJumpGrid, setShowJumpGrid] = useState<boolean>(false);
   const [referenceTab, setReferenceTab] = useState<'kjv' | 'oldKannada'>('kjv');
 
@@ -188,7 +184,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     ortho: false
   });
 
-  // User's assigned roles
+  // User's assigned roles & unified Review vs separate Final Editor workspace (TVD-01 Option A)
   const userRoles = useMemo(() => {
     if (currentUser.roles && currentUser.roles.length > 0) {
       return currentUser.roles;
@@ -196,25 +192,54 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     return [currentUser.role];
   }, [currentUser]);
 
-  // Active role tab inside Focus Mode
+  const reviewRoles = useMemo(
+    () => userRoles.filter((r) => !r.toLowerCase().includes('final')),
+    [userRoles]
+  );
+  const hasFinalRole = useMemo(
+    () => userRoles.some((r) => r.toLowerCase().includes('final')),
+    [userRoles]
+  );
+  const hasReviewOrCommRole = reviewRoles.length > 0;
+
+  const [workspaceMode, setWorkspaceMode] = useState<'review' | 'final'>(() =>
+    hasFinalRole && !hasReviewOrCommRole ? 'final' : 'review'
+  );
+
+  // Active role label kept in sync for API fallback & external selection
   const [activeRole, setActiveRole] = useState<string>(currentUser.role);
 
-  // Sync if currentUser.role changes externally
   useEffect(() => {
     if (currentUser.role && currentUser.role !== activeRole) {
       setActiveRole(currentUser.role);
     }
-  }, [currentUser.role]);
+    if (currentUser.role?.toLowerCase().includes('final')) {
+      setWorkspaceMode('final');
+    } else if (hasReviewOrCommRole) {
+      setWorkspaceMode('review');
+    } else if (hasFinalRole) {
+      setWorkspaceMode('final');
+    }
+  }, [currentUser.role, hasFinalRole, hasReviewOrCommRole]);
 
-  // Sync final text: strictly Col Q from sheet, NEVER Col O comments!
+  const isFinalEditorWorkspace = hasFinalRole && (!hasReviewOrCommRole || workspaceMode === 'final');
+
+  // Sync final text from canonical finalReading (falling back to reviews.final), never Committee notes
   useEffect(() => {
-    setFinalText(verse.reviews.final || '');
-  }, [verse.row, verse.reviews.final]);
+    setFinalText(verse.finalReading || verse.reviews.final || '');
+  }, [verse.verseId, verse.row, verse.finalReading, verse.reviews.final]);
 
   // Compute live multi-member approval progress
   const approvals = useMemo(() => {
-    return verse.approvals || computeVerseApprovals(verse.reviews, verse.confirms, team);
-  }, [verse, team]);
+    return verse.approvals || computeVerseApprovals(
+      verse.reviews,
+      verse.confirms,
+      team,
+      verse.reviewerApprovals,
+      verse.stageSnapshots,
+      { book: currentBook, chapter: verse.chapter, verseNumber: verse.verseNumber }
+    );
+  }, [verse, team, currentBook]);
 
   // Chat window state (Committee) - collapsed by default for reading ease
   const [isCommitteeChatCollapsed, setIsCommitteeChatCollapsed] = useState<boolean>(true);
@@ -254,16 +279,25 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     roleLabel: 'Technical Reviewer'
   });
 
-  // Check if current user is an assigned reviewer for this discipline
+  const isWithinUserScope = useMemo(() => {
+    if (!currentUser || !verse) return true;
+    return isMemberScopedToVerse(currentUser, {
+      book: currentBook,
+      chapter: verse.chapter,
+      verseNumber: verse.verseNumber
+    });
+  }, [currentUser, currentBook, verse]);
+
+  // Check if current user is an assigned reviewer for this discipline AND within book/chapter scope
   const isUserAssignedToDiscipline = (discKey: 'tech' | 'style' | 'ortho' | 'theo'): boolean => {
-    if (!currentUser) return false;
+    if (!currentUser || !isWithinUserScope) return false;
     const allUserRoles = [currentUser.role, ...userRoles].filter(Boolean).map((r) => r.toLowerCase());
     return allUserRoles.some((r) => r.includes(discKey));
   };
 
-  // Check if current user is an assigned committee member
+  // Check if current user is an assigned committee member AND within book/chapter scope
   const isUserAssignedToCommittee = (): boolean => {
-    if (!currentUser) return false;
+    if (!currentUser || !isWithinUserScope) return false;
     const allUserRoles = [currentUser.role, ...userRoles].filter(Boolean).map((r) => r.toLowerCase());
     return allUserRoles.some((r) => r.includes('comm'));
   };
@@ -307,19 +341,20 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
   // Auto-mark open discussion cards as read on verse change
   useEffect(() => {
     if (!isCommitteeChatCollapsed) {
-      const commComments = (verse.comments || []).filter((c) => c.authorRole.toLowerCase().includes('comm'));
+      const commComments = (verse.comments || []).filter((c) => matchesCommentDiscipline(c, 'comm'));
       markCommentsAsRead('comm', commComments.length);
     }
-    ['tech', 'style', 'ortho', 'theo'].forEach((key) => {
+    (['tech', 'style', 'ortho', 'theo'] as const).forEach((key) => {
       if (!collapsedDisciplines[key]) {
-        const discComments = (verse.comments || []).filter((c) => c.authorRole.toLowerCase().includes(key));
+        const discComments = (verse.comments || []).filter((c) => matchesCommentDiscipline(c, key));
         markCommentsAsRead(key, discComments.length);
       }
     });
   }, [verse.row, verse.verse, isCommitteeChatCollapsed, collapsedDisciplines]);
 
   // Is verse finalized and locked?
-  const isFinalized = verse.confirms.final || verse.status === 'Done';
+  const isFinalized = Boolean(verse.confirms.final || verse.finalLocked || verse.status === 'Done');
+  const isDraftMissing = isVerseMissingDraft(verse);
 
   // Check if a verse is confirmed by a specific role
   const isVerseConfirmedForRole = (v: VerseItem, rName: string): boolean => {
@@ -333,9 +368,24 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     return false;
   };
 
-  // Check if a verse is pending for activeRole
+  // Check if a verse is pending for the active workspace (Final vs Unified Review)
   const isVersePendingForActiveRole = (v: VerseItem): boolean => {
-    return !isVerseConfirmedForRole(v, activeRole) && v.status !== 'Done';
+    if (v.isReferenceOnly || v.status === 'Done') return false;
+    if (currentUser && !isMemberScopedToVerse(currentUser, { book: currentBook, chapter: v.chapter, verseNumber: v.verseNumber })) {
+      return false;
+    }
+    const hasDraft = hasDrafterProposal(v) && !isVerseMissingDraft(v);
+    if (isFinalEditorWorkspace) {
+      return hasDraft && !Boolean(v.confirms.final);
+    }
+    const rolesToCheck = reviewRoles.length > 0 ? reviewRoles : [activeRole];
+    return rolesToCheck.some((rName) => {
+      if (rName.toLowerCase().includes('draft')) {
+        return !hasDraft;
+      }
+      if (!hasDraft) return false;
+      return !isVerseConfirmedForRole(v, rName);
+    });
   };
 
   // Find next pending verse in current chapter
@@ -351,50 +401,40 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
       }
     }
     return null;
-  }, [allChapterVerses, currentIndex, activeRole]);
+  }, [allChapterVerses, currentIndex, activeRole, isFinalEditorWorkspace, reviewRoles]);
 
   // State for Y/N Impact Confirmation Modal
   const [showImpactModal, setShowImpactModal] = useState<boolean>(false);
   const [impactConfig, setImpactConfig] = useState<{
     actionType: ApprovalActionType;
     stageTitle: string;
+    roleLabel: string;
+    commentPreview?: string;
     onConfirm: () => Promise<void>;
   } | null>(null);
 
-  // Determine role type of active role tab
+  // Unified workspace role checks (respecting user assignment & scope)
+  const isAssignedToCommittee = isUserAssignedToCommittee();
+  const hasReviewerDisciplineRole = reviewRoles.some((r) => /tech|style|lang|ortho|theo/i.test(r));
   const roleUpper = activeRole.toUpperCase();
-  const isDisciplineReviewer =
-    roleUpper.includes('TECH') ||
-    roleUpper.includes('STYLE') ||
-    roleUpper.includes('ORTHO') ||
-    roleUpper.includes('THEO');
-  const isCommittee = roleUpper.includes('COMM');
-  const isFinalEditor = roleUpper.includes('FINAL');
-  const isDrafter = roleUpper.includes('DRAFT');
+  const isDisciplineReviewer = !isFinalEditorWorkspace && hasReviewerDisciplineRole;
+  const isCommittee = !isFinalEditorWorkspace && isAssignedToCommittee;
+  const isFinalEditor = isFinalEditorWorkspace;
 
   // Map to ReviewerRole for API
   const reviewerRole: ReviewerRole = useMemo(() => {
+    if (isFinalEditorWorkspace) return 'FINAL';
     if (roleUpper.includes('TECH')) return 'TECH';
     if (roleUpper.includes('STYLE')) return 'STYLE';
     if (roleUpper.includes('ORTHO')) return 'ORTHO';
     if (roleUpper.includes('THEO')) return 'THEO';
     if (roleUpper.includes('COMM')) return 'COMM';
-    if (roleUpper.includes('FINAL')) return 'FINAL';
     return 'DRAFTER';
-  }, [roleUpper]);
+  }, [roleUpper, isFinalEditorWorkspace]);
 
   // Confirmation status for tabs
-  const getRoleConfirmInfo = (roleName: string) => {
-    const up = roleName.toUpperCase();
-    if (up.includes('TECH')) return { isConfirmed: approvals.tech.isFullyApproved, label: 'Technical' };
-    if (up.includes('STYLE')) return { isConfirmed: approvals.style.isFullyApproved, label: 'Style & Language' };
-    if (up.includes('ORTHO')) return { isConfirmed: approvals.ortho.isFullyApproved, label: 'Orthographic' };
-    if (up.includes('THEO')) return { isConfirmed: approvals.theo.isFullyApproved, label: 'Theological' };
-    if (up.includes('COMM')) return { isConfirmed: approvals.comm.isFullyApproved, label: 'Committee' };
-    if (up.includes('FINAL')) return { isConfirmed: verse.confirms.final, label: 'Final Editor' };
-    if (up.includes('DRAFT')) return { isConfirmed: verse.confirms.drafter, label: 'Drafter' };
-    return { isConfirmed: false, label: roleName };
-  };
+  const getRoleConfirmInfo = (roleName: string) =>
+    getSharedRoleConfirmInfo(roleName, approvals, verse.confirms);
 
   const getRoleIcon = (roleName: string) => {
     const up = roleName.toUpperCase();
@@ -407,10 +447,48 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     return <FileUp size={14} />;
   };
 
-  const handleRoleTabClick = (newRole: string) => {
-    setActiveRole(newRole);
+  const handleJumpToStageCard = (roleName: string) => {
+    setWorkspaceMode('review');
+    setActiveRole(roleName);
     if (onSelectUserRole) {
-      onSelectUserRole(newRole);
+      onSelectUserRole(roleName);
+    }
+    const low = roleName.toLowerCase();
+    let targetId = '';
+    if (low.includes('comm')) {
+      setIsCommitteeChatCollapsed(false);
+      targetId = 'comm-delib-card';
+    } else if (low.includes('tech')) {
+      setCollapsedDisciplines((prev) => ({ ...prev, tech: false }));
+      targetId = 'disc-card-tech';
+    } else if (low.includes('style') || low.includes('lang')) {
+      setCollapsedDisciplines((prev) => ({ ...prev, style: false }));
+      targetId = 'disc-card-style';
+    } else if (low.includes('ortho')) {
+      setCollapsedDisciplines((prev) => ({ ...prev, ortho: false }));
+      targetId = 'disc-card-ortho';
+    } else if (low.includes('theo')) {
+      setCollapsedDisciplines((prev) => ({ ...prev, theo: false }));
+      targetId = 'disc-card-theo';
+    }
+    if (targetId) {
+      setTimeout(() => {
+        document.getElementById(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    }
+  };
+
+  const handleSelectWorkspace = (mode: 'review' | 'final') => {
+    setWorkspaceMode(mode);
+    const targetRole =
+      mode === 'final'
+        ? userRoles.find((r) => r.toLowerCase().includes('final')) || activeRole
+        : reviewRoles[0] || activeRole;
+    if (targetRole) {
+      setActiveRole(targetRole);
+      if (onSelectUserRole) {
+        onSelectUserRole(targetRole);
+      }
     }
   };
 
@@ -490,13 +568,15 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
 
   // Actions for Discipline Reviewers - Opens Impact Confirmation Modal
   const handleApproveDiscipline = () => {
-    if (isSubmitting || isFinalized || !isFocusEditable) return;
+    if (isSubmitting || isFinalized || !isFocusEditable || !isWithinUserScope) return;
     setImpactConfig({
       actionType: 'reviewer',
       stageTitle: getRoleConfirmInfo(activeRole).label,
+      roleLabel: activeRole,
+      commentPreview: commentText,
       onConfirm: async () => {
         setIsSubmitting(true);
-        await onApproveVerse(verse.row, reviewerRole, commentText.trim() || undefined);
+        await onApproveVerse(getVerseKey(verse), reviewerRole, commentText.trim() || undefined);
         setCommentText('');
         setIsSubmitting(false);
         if (nextPendingVerse) {
@@ -507,13 +587,14 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     setShowImpactModal(true);
   };
 
-  const handleSendComment = async () => {
-    if (!commentText.trim() || isSubmitting || isFinalized || !isFocusEditable) return;
+  const handleSendComment = async (overrideRole?: ReviewerRole) => {
+    if (!commentText.trim() || isSubmitting || isFinalized || !isFocusEditable || !isWithinUserScope) return;
+    const targetRole = overrideRole || reviewerRole;
     setIsSubmitting(true);
     if (onAddComment) {
-      await onAddComment(verse.row, reviewerRole, commentText.trim());
+      await onAddComment(getVerseKey(verse), targetRole, commentText.trim());
     } else if (onRequestEdit) {
-      await onRequestEdit(verse.row, reviewerRole, commentText.trim());
+      await onRequestEdit(getVerseKey(verse), targetRole, commentText.trim());
     }
     setCommentText('');
     setIsSubmitting(false);
@@ -522,12 +603,12 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
   // Send comment to specific discipline
   const handleSendDisciplineComment = async (discKey: 'tech' | 'style' | 'ortho' | 'theo', roleKey: ReviewerRole) => {
     const text = (disciplineCommentDrafts[discKey] || '').trim();
-    if (!text || isSubmitting || isFinalized || !isFocusEditable) return;
+    if (!text || isSubmitting || isFinalized || !isFocusEditable || !isUserAssignedToDiscipline(discKey)) return;
     setIsSubmitting(true);
     if (onAddComment) {
-      await onAddComment(verse.row, roleKey, text);
+      await onAddComment(getVerseKey(verse), roleKey, text);
     } else if (onRequestEdit) {
-      await onRequestEdit(verse.row, roleKey, text);
+      await onRequestEdit(getVerseKey(verse), roleKey, text);
     }
     setDisciplineCommentDrafts((prev) => ({ ...prev, [discKey]: '' }));
     setIsSubmitting(false);
@@ -535,14 +616,16 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
 
   // Approve specific discipline directly from its card
   const handleApproveDisciplineFromCard = (discKey: 'tech' | 'style' | 'ortho' | 'theo', roleKey: ReviewerRole, roleLabel: string) => {
-    if (isSubmitting || isFinalized || !isFocusEditable) return;
+    if (isSubmitting || isFinalized || !isFocusEditable || !isUserAssignedToDiscipline(discKey)) return;
     const text = (disciplineCommentDrafts[discKey] || '').trim();
     setImpactConfig({
       actionType: 'reviewer',
       stageTitle: `${roleLabel} Stage`,
+      roleLabel,
+      commentPreview: text,
       onConfirm: async () => {
         setIsSubmitting(true);
-        await onApproveVerse(verse.row, roleKey, text || undefined);
+        await onApproveVerse(getVerseKey(verse), roleKey, text || undefined);
         setDisciplineCommentDrafts((prev) => ({ ...prev, [discKey]: '' }));
         setIsSubmitting(false);
       }
@@ -556,7 +639,6 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
       roleKey: 'TECH' as ReviewerRole,
       roleName: 'Technical Reviewer',
       title: 'Technical Review',
-      columns: 'Cols G & H',
       color: '#2563eb',
       bgColor: '#eff6ff',
       borderColor: '#bfdbfe',
@@ -567,7 +649,6 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
       roleKey: 'STYLE' as ReviewerRole,
       roleName: 'Style & Language Reviewer',
       title: 'Style & Language Review',
-      columns: 'Cols I & J',
       color: '#d97706',
       bgColor: '#fffbeb',
       borderColor: '#fde68a',
@@ -578,7 +659,6 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
       roleKey: 'ORTHO' as ReviewerRole,
       roleName: 'Orthographic Reviewer',
       title: 'Orthographic Review',
-      columns: 'Cols K & L',
       color: '#4f46e5',
       bgColor: '#eef2ff',
       borderColor: '#c7d2fe',
@@ -589,7 +669,6 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
       roleKey: 'THEO' as ReviewerRole,
       roleName: 'Theological Reviewer',
       title: 'Theological Review',
-      columns: 'Cols M & N',
       color: '#e11d48',
       bgColor: '#fff1f2',
       borderColor: '#fecdd3',
@@ -598,9 +677,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
   ], []);
 
   const getDisciplineComments = (discKey: 'tech' | 'style' | 'ortho' | 'theo'): CommentItem[] => {
-    return (verse.comments || []).filter((c) =>
-      c.authorRole.toLowerCase().includes(discKey)
-    );
+    return (verse.comments || []).filter((c) => matchesCommentDiscipline(c, discKey));
   };
 
   const renderDisciplineCard = (disc: typeof DISCIPLINES_LIST[0]) => {
@@ -615,6 +692,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
 
     return (
       <div
+        id={`disc-card-${disc.key}`}
         key={disc.key}
         className="discipline-card"
         style={{
@@ -819,11 +897,29 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                               </>
                             )}
                             {cmt.isApproval && (
-                              <span style={{ fontSize: '0.6875rem', fontWeight: 700, padding: '0.05rem 0.35rem', borderRadius: '0.25rem', backgroundColor: '#dcfce7', color: '#166534' }}>
-                                ✓ Approved
+                              <span style={{ fontSize: '0.6875rem', fontWeight: 700, padding: '0.05rem 0.35rem', borderRadius: '0.25rem', backgroundColor: '#dcfce7', color: '#166534', border: '1px solid #86efac' }}>
+                                ✓ Approved (Y)
                               </span>
                             )}
                             <time style={{ color: '#94a3b8' }}>{cmt.timeAgo}</time>
+                            {hasAdminAccess && onDeleteComment && (
+                              <button
+                                type="button"
+                                onClick={() => onDeleteComment(verse, cmt)}
+                                title={cmt.isApproval ? 'Admin: Delete entry & revoke approval' : 'Admin: Delete comment'}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  color: '#94a3b8',
+                                  cursor: 'pointer',
+                                  padding: '0 0.15rem',
+                                  display: 'inline-flex',
+                                  alignItems: 'center'
+                                }}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            )}
                           </div>
 
                           <div className={`chat-bubble-box ${isMe ? 'me' : 'other'}`}>
@@ -842,7 +938,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
             </div>
 
             {/* Strict Intra-Team Commenting Boundary */}
-            {isAssigned && !isFinalized && !verse.isReferenceOnly ? (
+            {isAssigned && isFocusEditable && !isFinalized && !verse.isReferenceOnly && !isDraftMissing ? (
               <div className="comment-composer" style={{ marginTop: '0.5rem' }}>
                 <textarea
                   rows={2}
@@ -865,7 +961,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                       disabled={!draftText.trim() || isSubmitting}
                       onClick={() => handleSendDisciplineComment(disc.key, disc.roleKey)}
                       aria-label="Send note"
-                      title="Post note to column"
+                      title="Post review observation"
                     >
                       <Send size={13} />
                     </button>
@@ -896,7 +992,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                 </div>
               </div>
             ) : (
-              !isAssigned && (
+              (!isAssigned || isFinalized) && (
                 <div style={{
                   fontSize: '0.75rem',
                   color: 'var(--theme-text-muted)',
@@ -911,7 +1007,19 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                 }}>
                   <Lock size={13} color="var(--theme-text-muted)" />
                   <span>
-                    Read-only deliberation · Only assigned <b>{disc.title}</b> members ({[...approvalStatus.approvedMembers, ...approvalStatus.pendingMembers].join(', ') || 'assigned in Config'}) can post observations or confirm this stage.
+                    {isFinalized ? (
+                      <>
+                        <b>Finalized &amp; Locked</b> · All reviews and comments are locked for {verse.verse}.
+                      </>
+                    ) : !isWithinUserScope ? (
+                      <>
+                        Read-only outside your assigned scope · Your Book &amp; Chapter assignment does not include <b>{verse.verse}</b>.
+                      </>
+                    ) : (
+                      <>
+                        Read-only deliberation · Only assigned <b>{disc.title}</b> members ({[...approvalStatus.approvedMembers, ...approvalStatus.pendingMembers].join(', ') || 'team directory'}) can post observations or confirm this stage.
+                      </>
+                    )}
                   </span>
                 </div>
               )
@@ -1107,11 +1215,12 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     const isAssigned = isUserAssignedToCommittee();
     const isFullyApproved = approvals.comm.isFullyApproved;
     const isMeApproved = approvals.comm.approvedMembers.some((m) => isCommentByCurrentUser(m, currentUser?.name));
-    const commComments = (verse.comments || []).filter((c) => c.authorRole.toLowerCase().includes('comm'));
+    const commComments = (verse.comments || []).filter((c) => matchesCommentDiscipline(c, 'comm'));
     const unreadCount = getUnreadCommentsCount('comm', commComments);
 
     return (
       <section
+        id="comm-delib-card"
         className="discussion-card"
         style={{
           borderLeft: '4px solid #9333ea',
@@ -1266,11 +1375,29 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                               </>
                             )}
                             {cmt.isApproval && (
-                              <span style={{ fontSize: '0.6875rem', fontWeight: 700, padding: '0.05rem 0.35rem', borderRadius: '0.25rem', backgroundColor: '#dcfce7', color: '#166534' }}>
-                                ✓ Approved
+                              <span style={{ fontSize: '0.6875rem', fontWeight: 700, padding: '0.05rem 0.35rem', borderRadius: '0.25rem', backgroundColor: '#dcfce7', color: '#166534', border: '1px solid #86efac' }}>
+                                ✓ Approved (Y)
                               </span>
                             )}
                             <time style={{ color: '#94a3b8' }}>{cmt.timeAgo}</time>
+                            {hasAdminAccess && onDeleteComment && (
+                              <button
+                                type="button"
+                                onClick={() => onDeleteComment(verse, cmt)}
+                                title={cmt.isApproval ? 'Admin: Delete entry & revoke approval' : 'Admin: Delete comment'}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  color: '#94a3b8',
+                                  cursor: 'pointer',
+                                  padding: '0 0.15rem',
+                                  display: 'inline-flex',
+                                  alignItems: 'center'
+                                }}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            )}
                           </div>
 
                           <div className={`chat-bubble-box ${isMe ? 'me' : 'other'}`}>
@@ -1289,7 +1416,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
             </div>
 
             {/* If user is in Committee */}
-            {isAssigned && !isFinalized && !verse.isReferenceOnly ? (
+            {isAssigned && isFocusEditable && !isFinalized && !verse.isReferenceOnly && !isDraftMissing ? (
               <div className="comment-composer">
                 <textarea
                   id="committee-comment-composer"
@@ -1308,7 +1435,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                       type="button"
                       className="send-comment"
                       disabled={!commentText.trim() || isSubmitting}
-                      onClick={handleSendComment}
+                      onClick={() => handleSendComment('COMM')}
                       aria-label="Send committee note"
                       title="Post deliberation note"
                     >
@@ -1341,7 +1468,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                 </div>
               </div>
             ) : (
-              !isAssigned && (
+              (!isAssigned || isFinalized) && (
                 <div style={{
                   fontSize: '0.75rem',
                   color: 'var(--theme-text-muted)',
@@ -1356,7 +1483,19 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                 }}>
                   <Lock size={13} color="var(--theme-text-muted)" />
                   <span>
-                    Read-only deliberation · Only assigned <b>Committee</b> members ({[...approvals.comm.approvedMembers, ...approvals.comm.pendingMembers].join(', ') || 'assigned in Config'}) can post deliberation notes or confirm consensus.
+                    {isFinalized ? (
+                      <>
+                        <b>Finalized &amp; Locked</b> · Committee deliberation and consensus are locked for {verse.verse}.
+                      </>
+                    ) : !isWithinUserScope ? (
+                      <>
+                        Read-only outside your assigned scope · Your Book &amp; Chapter assignment does not include <b>{verse.verse}</b>.
+                      </>
+                    ) : (
+                      <>
+                        Read-only deliberation · Only assigned <b>Committee</b> members ({[...approvals.comm.approvedMembers, ...approvals.comm.pendingMembers].join(', ') || 'assigned in Config'}) can post deliberation notes or confirm consensus.
+                      </>
+                    )}
                   </span>
                 </div>
               )
@@ -1395,10 +1534,12 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     setImpactConfig({
       actionType: 'committee',
       stageTitle: 'Committee Consensus Verdict',
+      roleLabel: 'Committee',
+      commentPreview: commentText,
       onConfirm: async () => {
         if (onApproveConsensus) {
           setIsSubmitting(true);
-          await onApproveConsensus(verse.row, commentText.trim());
+          await onApproveConsensus(getVerseKey(verse), commentText.trim());
           setCommentText('');
           setIsSubmitting(false);
           if (nextPendingVerse) {
@@ -1420,10 +1561,12 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     setImpactConfig({
       actionType: 'final',
       stageTitle: 'Final Publication & Canonical Lock',
+      roleLabel: 'Final Editor',
+      commentPreview: undefined,
       onConfirm: async () => {
         if (onSubmitFinal) {
           setIsSubmitting(true);
-          await onSubmitFinal(verse.row, finalText.trim());
+          await onSubmitFinal(getVerseKey(verse), finalText.trim());
           setIsSubmitting(false);
           if (nextPendingVerse) {
             onSelectVerseIndex(nextPendingVerse.index);
@@ -1436,22 +1579,13 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
 
   const progressPercent = Math.round(((currentIndex + 1) / totalInChapter) * 100);
 
-  const statusBadgeColor = useMemo(() => {
-    switch (verse.status) {
-      case 'Done': return 'green';
-      case 'Awaiting Review': return 'blue';
-      case 'Under Review': return 'amber';
-      case 'Awaiting Committee': return 'blue';
-      case 'Needs Final': return 'amber';
-      default: return 'red';
-    }
-  }, [verse.status]);
+  const statusBadgeColor = getStatusBadgeColor(verse.status);
 
   // Filtered comments for discipline views
   const disciplineComments = useMemo(() => {
     if (!verse.comments) return [];
     if (isCommittee) {
-      return verse.comments.filter((c) => c.authorRole.toLowerCase().includes('comm'));
+      return verse.comments.filter((c) => matchesCommentDiscipline(c, 'comm'));
     }
     return verse.comments;
   }, [verse.comments, isCommittee]);
@@ -1551,9 +1685,10 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                         const isCurrent = idx === currentIndex;
                         const isDone = v.status === 'Done';
                         const isUnderReview = v.status === 'Under Review';
+                        const isMissingSlot = isVerseMissingDraft(v);
                         return (
                           <button
-                            key={v.row}
+                            key={getVerseKey(v)}
                             type="button"
                             onClick={() => {
                               onSelectVerseIndex(idx);
@@ -1564,11 +1699,17 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                               borderRadius: '0.375rem',
                               fontSize: '0.75rem',
                               fontWeight: isCurrent ? 800 : 600,
-                              border: isCurrent ? '2px solid #2563eb' : '1px solid var(--theme-border)',
+                              border: isCurrent
+                                ? '2px solid #2563eb'
+                                : isMissingSlot
+                                ? '1px dashed rgba(217, 119, 6, 0.55)'
+                                : '1px solid var(--theme-border)',
                               backgroundColor: isCurrent
                                 ? 'rgba(37, 99, 235, 0.18)'
                                 : isDone
                                 ? 'rgba(16, 185, 129, 0.15)'
+                                : isMissingSlot
+                                ? 'rgba(245, 158, 11, 0.1)'
                                 : isUnderReview
                                 ? 'rgba(2, 132, 199, 0.12)'
                                 : 'var(--theme-box-bg)',
@@ -1576,15 +1717,21 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                                 ? '#3b82f6'
                                 : isDone
                                 ? '#10b981'
+                                : isMissingSlot
+                                ? '#d97706'
                                 : isUnderReview
                                 ? '#0284c7'
                                 : 'var(--theme-text)',
                               cursor: 'pointer',
                               textAlign: 'center'
                             }}
-                            title={`${v.verse} (${v.status})`}
+                            title={
+                              isMissingSlot
+                                ? `${v.verse} — Not yet uploaded by Drafter`
+                                : `${v.verse} (${v.status})`
+                            }
                           >
-                            {idx + 1}
+                            {v.verseNumber}
                           </button>
                         );
                       })}
@@ -1837,25 +1984,135 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
             <Lock size={18} color="#10b981" />
             <span>
-              <b>This verse is finalized and published.</b> All 18 columns are locked.
+              <b>This verse is finalized and published.</b> Further edits are locked.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => onOpenWhatsApp(verse)}
-            style={{
-              padding: '0.3rem 0.75rem',
-              backgroundColor: '#10b981',
-              color: '#ffffff',
-              border: 'none',
-              borderRadius: '0.375rem',
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              cursor: 'pointer'
-            }}
-          >
-            Request Re-Opening via WhatsApp
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            {hasAdminAccess && onUnlockVerse && (
+              confirmUnlock ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isUnlocking}
+                    onClick={async () => {
+                      setIsUnlocking(true);
+                      try {
+                        await onUnlockVerse(verse);
+                        setConfirmUnlock(false);
+                      } finally {
+                        setIsUnlocking(false);
+                      }
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.3rem',
+                      padding: '0.3rem 0.75rem',
+                      backgroundColor: '#d97706',
+                      color: '#ffffff',
+                      border: 'none',
+                      borderRadius: '0.375rem',
+                      fontSize: '0.75rem',
+                      fontWeight: 700,
+                      cursor: isUnlocking ? 'wait' : 'pointer'
+                    }}
+                  >
+                    <Unlock size={13} />
+                    <span>{isUnlocking ? 'Unlocking…' : 'Confirm Unlock?'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isUnlocking}
+                    onClick={() => setConfirmUnlock(false)}
+                    style={{
+                      padding: '0.3rem 0.6rem',
+                      backgroundColor: 'transparent',
+                      color: 'var(--theme-text-muted)',
+                      border: '1px solid var(--theme-border)',
+                      borderRadius: '0.375rem',
+                      fontSize: '0.75rem',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmUnlock(true)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.3rem',
+                    padding: '0.3rem 0.75rem',
+                    backgroundColor: 'rgba(245, 158, 11, 0.15)',
+                    color: '#d97706',
+                    border: '1px solid rgba(245, 158, 11, 0.4)',
+                    borderRadius: '0.375rem',
+                    fontSize: '0.75rem',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                  title="Admin: Unlock finalized verse for editing"
+                >
+                  <Unlock size={13} />
+                  <span>Unlock Verse (Admin)</span>
+                </button>
+              )
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenWhatsApp(verse)}
+              style={{
+                padding: '0.3rem 0.75rem',
+                backgroundColor: '#10b981',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '0.375rem',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                cursor: 'pointer'
+              }}
+            >
+              Request Re-Opening via WhatsApp
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!verse.isReferenceOnly && isDraftMissing && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '0.85rem 1.25rem',
+          backgroundColor: 'rgba(245, 158, 11, 0.1)',
+          border: '1px solid rgba(217, 119, 6, 0.35)',
+          borderRadius: '0.625rem',
+          color: 'var(--theme-text)',
+          fontSize: '0.8125rem',
+          flexWrap: 'wrap',
+          gap: '0.75rem'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', flex: 1, minWidth: '240px' }}>
+            <BookOpen size={18} color="#d97706" style={{ flexShrink: 0 }} />
+            <span>
+              <b>Pending Drafter Upload:</b> <b>{verse.verse}</b> has not been uploaded by the drafter yet. Canonical KJV and Greek references are aligned to this exact verse slot; review and sign-off will unlock once this verse is drafted and uploaded.
+            </span>
+          </div>
+          <span style={{
+            fontSize: '0.6875rem',
+            fontWeight: 700,
+            padding: '0.2rem 0.55rem',
+            borderRadius: '0.25rem',
+            backgroundColor: '#fef3c7',
+            color: '#92400e',
+            flexShrink: 0
+          }}>
+            Not Yet Drafted
+          </span>
         </div>
       )}
 
@@ -1878,7 +2135,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', flex: 1, minWidth: '240px' }}>
             <BookOpen size={18} color="#3b82f6" style={{ flexShrink: 0 }} />
             <span>
-              <b>Reference &amp; Study Mode:</b> Authentic Canonical KJV text and Strong's Concordance are active for study. Translation sheet setup for <b>{currentBook}</b> can be configured from Settings.
+              <b>Reference &amp; Study Mode:</b> Authentic Canonical KJV text and Strong's Concordance are active for study. Translation workspace setup for <b>{currentBook}</b> can be configured from Settings.
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -1900,7 +2157,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                   cursor: 'pointer',
                   transition: 'all 0.15s ease'
                 }}
-                title="Open Settings to initialize book sheet or configure target dates"
+                title="Open Settings to initialize book or configure target dates"
               >
                 <Sliders size={13} />
                 <span>Configure in Settings</span>
@@ -1921,41 +2178,84 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
         </div>
       )}
 
-      {/* Horizontal Role Tabs Bar */}
-      <nav className="focus-role-tabs-bar" aria-label="Reviewer roles">
-        <span className="focus-role-tabs-label">
-          {userRoles.length > 1 ? 'YOUR ROLES:' : 'ROLE MODE:'}
-        </span>
-        <div className="focus-role-tabs-list">
-          {userRoles.map((roleName) => {
-            const isActive = activeRole === roleName;
-            const confirmInfo = getRoleConfirmInfo(roleName);
-            const isComm = roleName.toLowerCase().includes('comm');
-            const isFin = roleName.toLowerCase().includes('final');
-            const isDr = roleName.toLowerCase().includes('draft');
-
-            let roleThemeClass = '';
-            if (isComm) roleThemeClass = 'committee';
-            else if (isFin) roleThemeClass = 'final';
-            else if (isDr) roleThemeClass = 'drafter';
-
-            return (
+      {/* Unified Workspace Bar + Clickable Stage Jump Chips (TVD-01 Option A) */}
+      <nav className="focus-role-tabs-bar" aria-label="Workspace and stage status">
+        {hasFinalRole && hasReviewOrCommRole && (
+          <>
+            <span className="focus-role-tabs-label">WORKSPACE:</span>
+            <div className="focus-role-tabs-list">
               <button
-                key={roleName}
                 type="button"
-                className={`focus-role-tab ${isActive ? `active ${roleThemeClass}` : ''}`}
-                onClick={() => handleRoleTabClick(roleName)}
-                title={`Switch review mode to ${roleName}`}
+                className={`focus-role-tab ${!isFinalEditorWorkspace ? 'active' : ''}`}
+                onClick={() => handleSelectWorkspace('review')}
+                title="Unified Review & Committee Deliberation Workspace"
               >
-                <span className="role-tab-icon">{getRoleIcon(roleName)}</span>
-                <span>{roleName}</span>
-                <span className={`role-tab-badge ${confirmInfo.isConfirmed ? 'confirmed' : 'pending'}`}>
-                  {confirmInfo.isConfirmed ? '✓ Approved' : 'Pending'}
+                <span className="role-tab-icon"><Users size={14} /></span>
+                <span>Review &amp; Deliberation</span>
+              </button>
+              <button
+                type="button"
+                className={`focus-role-tab ${isFinalEditorWorkspace ? 'active final' : ''}`}
+                onClick={() => handleSelectWorkspace('final')}
+                title="Dedicated Final Editor Sign-Off Workspace"
+              >
+                <span className="role-tab-icon"><Lock size={14} /></span>
+                <span>Final Editor</span>
+                <span className={`role-tab-badge ${getRoleConfirmInfo('Final Editor').isConfirmed ? 'confirmed' : 'pending'}`}>
+                  {getRoleConfirmInfo('Final Editor').isConfirmed ? '✓ Approved' : 'Pending'}
                 </span>
               </button>
-            );
-          })}
-        </div>
+            </div>
+            <span style={{ color: 'var(--theme-border)', fontWeight: 700, padding: '0 0.25rem' }}>|</span>
+          </>
+        )}
+
+        {!hasReviewOrCommRole && hasFinalRole ? (
+          <>
+            <span className="focus-role-tabs-label">WORKSPACE:</span>
+            <div className="focus-role-tabs-list">
+              <span className="focus-role-tab active final" style={{ cursor: 'default' }}>
+                <span className="role-tab-icon"><Lock size={14} /></span>
+                <span>Final Editor Sign-Off</span>
+                <span className={`role-tab-badge ${getRoleConfirmInfo('Final Editor').isConfirmed ? 'confirmed' : 'pending'}`}>
+                  {getRoleConfirmInfo('Final Editor').isConfirmed ? '✓ Approved' : 'Pending'}
+                </span>
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            <span className="focus-role-tabs-label">
+              {reviewRoles.length > 1 ? 'MY STAGES:' : 'YOUR STAGE:'}
+            </span>
+            <div className="focus-role-tabs-list">
+              {reviewRoles.map((roleName) => {
+                const confirmInfo = getRoleConfirmInfo(roleName);
+                const isComm = roleName.toLowerCase().includes('comm');
+                const isDr = roleName.toLowerCase().includes('draft');
+                let roleThemeClass = '';
+                if (isComm) roleThemeClass = 'committee';
+                else if (isDr) roleThemeClass = 'drafter';
+
+                return (
+                  <button
+                    key={roleName}
+                    type="button"
+                    className={`focus-role-tab ${!isFinalEditorWorkspace ? `active ${roleThemeClass}` : ''}`}
+                    onClick={() => handleJumpToStageCard(roleName)}
+                    title={isDr ? 'Drafter assignment status' : `Jump to ${roleName} card below`}
+                  >
+                    <span className="role-tab-icon">{getRoleIcon(roleName)}</span>
+                    <span>{roleName}</span>
+                    <span className={`role-tab-badge ${confirmInfo.isConfirmed ? 'confirmed' : 'pending'}`}>
+                      {confirmInfo.isConfirmed ? '✓ Approved' : 'Pending'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
       </nav>
 
       {/* Comparison Grid: Base Reference & Proposed Translation */}
@@ -1998,7 +2298,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                       color: referenceTab === 'oldKannada' ? '#8b5cf6' : 'var(--theme-text-muted)',
                       cursor: 'pointer'
                     }}
-                    title="Historical Old Kannada (KJV) reading from Column C"
+                    title="Historical Old Kannada (KJV) reading"
                   >
                     📜 Old Kannada
                   </button>
@@ -2064,13 +2364,13 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
               style={{
                 fontSize: `${fontSize}px`,
                 lineHeight: 1.55,
-                color: !verse.proposed && verse.isReferenceOnly ? '#94a3b8' : undefined,
-                fontStyle: !verse.proposed && verse.isReferenceOnly ? 'italic' : undefined
+                color: !verse.proposed && (verse.isReferenceOnly || isDraftMissing) ? '#94a3b8' : undefined,
+                fontStyle: !verse.proposed && (verse.isReferenceOnly || isDraftMissing) ? 'italic' : undefined
               }}
             >
               {trimReadingText(verse.proposed) || (verse.isReferenceOnly
                 ? `Translation drafting has not yet started for ${currentBook}. Canonical KJV and Greek references are loaded for preparation.`
-                : 'No proposed translation entered yet.')
+                : `Not yet uploaded by drafter for ${verse.verse}. Canonical KJV text is aligned to this verse slot.`)
               }
             </p>
           )}
@@ -2151,10 +2451,10 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
               )}
 
               {/* Fallback raw view if parser extracted 0 items */}
-              {parsedContent.wordPairs.length === 0 && parsedContent.notes.length === 0 && verse.drafterCmt && (
+              {parsedContent.wordPairs.length === 0 && parsedContent.notes.length === 0 && (verse.drafterCmtHtml || verse.drafterCmt) && (
                 <div
                   style={{ fontSize: '0.875rem', lineHeight: 1.6, color: 'var(--theme-text)', whiteSpace: 'pre-wrap', padding: '0.5rem 0' }}
-                  dangerouslySetInnerHTML={{ __html: verse.drafterCmtHtml || verse.drafterCmt }}
+                  dangerouslySetInnerHTML={{ __html: verse.drafterCmtHtml ? trimReadingHtml(verse.drafterCmtHtml) : verse.drafterCmt }}
                 />
               )}
             </div>
@@ -2163,46 +2463,92 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* ROLE WORKSPACE SECTION (Adapts dynamically to the selected role tab)       */}
+      {/* ROLE WORKSPACE SECTION (Unified Review & Deliberation vs Final Editor)   */}
       {/* ========================================================================= */}
 
       {/* ------------------------------------------------------------------------- */}
-      {/* CASE 1: COMMITTEE MEMBER ROLE TAB                                          */}
+      {/* CASE 1: UNIFIED REVIEW & DELIBERATION WORKSPACE (Reviewers + Committee)  */}
       {/* ------------------------------------------------------------------------- */}
-      {isCommittee && (
+      {!isFinalEditorWorkspace && (
         <section className="committee-workspace">
-          {/* Inline Smart Guidance Badge for Committee */}
-          <div className="inline-guidance-card committee">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-              <Users size={15} color="#7e22ce" />
-              <b style={{ color: '#581c87', fontSize: '0.75rem' }}>COMMITTEE DELIBERATION GUIDANCE</b>
+          {/* Dynamic Inline Guidance for Unified Workspace */}
+          {isAssignedToCommittee && hasReviewerDisciplineRole ? (
+            <div className="inline-guidance-card committee">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <Users size={15} color="#7e22ce" />
+                <b style={{ color: '#581c87', fontSize: '0.75rem' }}>UNIFIED REVIEW &amp; COMMITTEE GUIDANCE</b>
+              </div>
+              <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: '#6b21a8', lineHeight: 1.45 }}>
+                <b>Your Action:</b> Complete your assigned Discipline Review and Committee Deliberation directly below — no mode switching needed. All cards for your assigned roles are unlocked simultaneously.
+              </p>
+              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.6875rem', color: '#7e22ce', flexWrap: 'wrap' }}>
+                <span><b>Disciplines:</b> {pendingDisciplineSummary}</span>
+                <span>•</span>
+                <span>
+                  <b>Committee:</b>{' '}
+                  {approvals.comm.totalRequired > 1
+                    ? `${approvals.comm.approvedCount} of ${approvals.comm.totalRequired} confirmed`
+                    : approvals.comm.isFullyApproved
+                      ? 'Confirmed'
+                      : 'Pending'}
+                </span>
+              </div>
             </div>
-            <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: '#6b21a8', lineHeight: 1.45 }}>
-              <b>Your Action:</b> Deliberate with fellow pastors/committee members on the 4 reviewer findings below. Post discussion notes or questions in the composer, and click <b>Confirm Committee Conclusion (Y)</b> to approve.
-            </p>
-            <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.6875rem', color: '#7e22ce', flexWrap: 'wrap' }}>
-              <span>
-                <b>Status:</b>{' '}
-                {approvals.comm.totalRequired > 1
-                  ? `${approvals.comm.approvedCount} of ${approvals.comm.totalRequired} committee members confirmed.`
-                  : approvals.comm.isFullyApproved
-                    ? 'Committee consensus confirmed.'
-                    : 'Awaiting committee confirmation.'}
-              </span>
+          ) : isAssignedToCommittee ? (
+            <div className="inline-guidance-card committee">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <Users size={15} color="#7e22ce" />
+                <b style={{ color: '#581c87', fontSize: '0.75rem' }}>COMMITTEE DELIBERATION GUIDANCE</b>
+              </div>
+              <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: '#6b21a8', lineHeight: 1.45 }}>
+                <b>Your Action:</b> Deliberate with fellow pastors/committee members on the 4 reviewer findings below. Post discussion notes or questions in the composer, and click <b>Confirm Consensus (Y)</b> to approve.
+              </p>
+              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.6875rem', color: '#7e22ce', flexWrap: 'wrap' }}>
+                <span>
+                  <b>Status:</b>{' '}
+                  {approvals.comm.totalRequired > 1
+                    ? `${approvals.comm.approvedCount} of ${approvals.comm.totalRequired} committee members confirmed.`
+                    : approvals.comm.isFullyApproved
+                      ? 'Committee consensus confirmed.'
+                      : 'Awaiting committee confirmation.'}
+                </span>
+              </div>
             </div>
-          </div>
+          ) : hasReviewerDisciplineRole ? (
+            <div className="inline-guidance-card discipline">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <Sparkles size={15} color="var(--theme-accent, #38bdf8)" />
+                <b style={{ color: 'var(--theme-accent, #38bdf8)', fontSize: '0.75rem' }}>TRANSLATION GUIDANCE ({reviewRoles.join(' · ').toUpperCase()})</b>
+              </div>
+              <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: 'var(--theme-text)', lineHeight: 1.45 }}>
+                <b>Your Action:</b> Review the proposed Kannada reading against the Greek and KJV text. Post linguistic observations in your discipline card(s) below, or click <b>Confirm Review (Y)</b> when ready.
+              </p>
+              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.6875rem', color: 'var(--theme-text-muted)', flexWrap: 'wrap' }}>
+                <span><b>Next Stage:</b> Advances to Committee consensus once all 4 disciplines confirm.</span>
+                <span>•</span>
+                <span><b>Waiting On:</b> {pendingDisciplineSummary}</span>
+              </div>
+            </div>
+          ) : null}
 
-          {/* Engaging Live Team Deliberation Hub Header (Option A) */}
+          {/* Engaging Live Team Deliberation Hub Header */}
           {renderDeliberationHubHeader()}
 
-          {/* Committee Discussions */}
-          {renderCommitteeCard()}
+          {/* Show user's highest priority cards first without hiding anything */}
+          {isAssignedToCommittee ? (
+            <>
+              {renderCommitteeCard()}
+              {renderAllDisciplineCards()}
+            </>
+          ) : (
+            <>
+              {renderAllDisciplineCards()}
+              {renderCommitteeCard()}
+            </>
+          )}
 
-          {/* 4-Discipline Reviewer Findings */}
-          {renderAllDisciplineCards()}
-
-          {/* Reference Mode Notice for Committee */}
-          {!isFinalized && verse.isReferenceOnly && (
+          {/* Reference / Missing Draft Notice */}
+          {!isFinalized && (verse.isReferenceOnly || isDraftMissing) && (
             <div
               style={{
                 display: 'flex',
@@ -2218,14 +2564,18 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
               }}
             >
               <BookOpen size={16} color="var(--theme-text-muted)" />
-              <span>Viewing in Reference &amp; Study Mode. Committee deliberation will activate once a worksheet for {currentBook} is created in Google Sheets.</span>
+              <span>
+                {verse.isReferenceOnly
+                  ? `Viewing in Reference & Study Mode. Review & deliberation actions will activate once ${currentBook} is initialized in Settings.`
+                  : `Waiting for Drafter upload for ${verse.verse}. Review & consensus unlock once the drafter uploads this verse.`}
+              </span>
             </div>
           )}
         </section>
       )}
 
       {/* ------------------------------------------------------------------------- */}
-      {/* CASE 2: FINAL EDITOR ROLE TAB                                              */}
+      {/* CASE 2: FINAL EDITOR WORKSPACE (Kept Separate per Option A)              */}
       {/* ------------------------------------------------------------------------- */}
       {isFinalEditor && (
         <section className="final-editor-workspace">
@@ -2239,7 +2589,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
               <b>Your Action:</b> Adopt the Drafter reading or craft the canonical Kannada Scripture text below. Verify quality guidelines, then click <b>Final Sign-Off &amp; Lock</b>.
             </p>
             <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.6875rem', color: '#be123c' }}>
-              <span><b>Next Stage:</b> Marks the verse as Done and protects all 18 columns in Google Sheets.</span>
+              <span><b>Next Stage:</b> Marks the verse as Done and locks it against further edits.</span>
             </div>
           </div>
 
@@ -2254,11 +2604,11 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                     Baseline proposed Kannada translation drafted by drafter team
                   </h4>
                 </div>
-                {!verse.isReferenceOnly && (
+                {!verse.isReferenceOnly && !isFinalized && isFocusEditable && (
                   <button
                     type="button"
                     className="btn-text-action"
-                    onClick={() => setFinalText(verse.proposed)}
+                    onClick={() => setFinalText(verse.proposed || '')}
                     title="Adopt drafter proposed text into Final Editor below"
                   >
                     <Copy size={13} /> Adopt Drafter Reading
@@ -2303,33 +2653,37 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
               </span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: 'pointer' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: isFinalized ? 'default' : 'pointer' }}>
                 <input
                   type="checkbox"
+                  disabled={isFinalized || !isFocusEditable}
                   checked={checklist.fidelity}
                   onChange={(e) => setChecklist({ ...checklist, fidelity: e.target.checked })}
                 />
                 <span>KJV 1611 Fidelity Verified</span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: 'pointer' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: isFinalized ? 'default' : 'pointer' }}>
                 <input
                   type="checkbox"
+                  disabled={isFinalized || !isFocusEditable}
                   checked={checklist.register}
                   onChange={(e) => setChecklist({ ...checklist, register: e.target.checked })}
                 />
                 <span>Kannada Register &amp; Syntax Checked</span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: 'pointer' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: isFinalized ? 'default' : 'pointer' }}>
                 <input
                   type="checkbox"
+                  disabled={isFinalized || !isFocusEditable}
                   checked={checklist.theology}
                   onChange={(e) => setChecklist({ ...checklist, theology: e.target.checked })}
                 />
                 <span>Theological Terminology Aligned</span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: 'pointer' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.75rem', color: 'var(--theme-text)', cursor: isFinalized ? 'default' : 'pointer' }}>
                 <input
                   type="checkbox"
+                  disabled={isFinalized || !isFocusEditable}
                   checked={checklist.ortho}
                   onChange={(e) => setChecklist({ ...checklist, ortho: e.target.checked })}
                 />
@@ -2350,7 +2704,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
               </span>
             </div>
 
-            {!verse.isReferenceOnly && (
+            {!verse.isReferenceOnly && !isDraftMissing && (
               <textarea
                 className="conclusion-textarea"
                 placeholder="Enter final canonical Kannada reading or click 'Adopt Drafter Reading' above..."
@@ -2363,7 +2717,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
             )}
 
             {!isFinalized && (
-              verse.isReferenceOnly ? (
+              verse.isReferenceOnly || isDraftMissing ? (
                 <div style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -2377,12 +2731,16 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                   fontSize: '0.8125rem'
                 }}>
                   <BookOpen size={15} color="var(--theme-text-muted)" />
-                  <span>Reference Mode: Canonical sign-off will activate once a worksheet for {currentBook} is created in Google Sheets.</span>
+                  <span>
+                    {verse.isReferenceOnly
+                      ? `Reference Mode: Canonical sign-off will activate once ${currentBook} is initialized in Settings.`
+                      : `Pending Drafter Upload: Final sign-off unlocks after ${verse.verse} is drafted and reviewed.`}
+                  </span>
                 </div>
               ) : (
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1rem' }}>
                   <span style={{ fontSize: '0.75rem', color: 'var(--theme-text-muted)' }}>
-                    Approving will lock all 18 columns for row {verse.row} in Google Sheets.
+                    Approving will finalize and lock {verse.verse} against further edits.
                   </span>
                   <button
                     type="button"
@@ -2398,75 +2756,6 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
             )}
           </div>
         </section>
-      )}
-
-      {/* ------------------------------------------------------------------------- */}
-      {/* CASE 3: DRAFTER ROLE TAB                                                   */}
-      {/* ------------------------------------------------------------------------- */}
-      {isDrafter && (
-        <section className="drafter-workspace" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-          {/* Engaging Live Team Deliberation Hub Header (Option A) */}
-          {renderDeliberationHubHeader()}
-
-          {/* Committee Discussions */}
-          {renderCommitteeCard()}
-
-          {/* 4-Discipline Review Findings */}
-          {renderAllDisciplineCards()}
-        </section>
-      )}
-
-      {/* ------------------------------------------------------------------------- */}
-      {/* CASE 4: DISCIPLINE REVIEWER ROLE TAB (Tech, Style, Ortho, Theo)            */}
-      {/* ------------------------------------------------------------------------- */}
-      {isDisciplineReviewer && (
-        <>
-          {/* Inline Smart Guidance Badge for Discipline */}
-          <div className="inline-guidance-card discipline">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-              <Sparkles size={15} color="var(--theme-accent, #38bdf8)" />
-              <b style={{ color: 'var(--theme-accent, #38bdf8)', fontSize: '0.75rem' }}>TRANSLATION GUIDANCE ({activeRole.toUpperCase()})</b>
-            </div>
-            <p style={{ margin: '0.2rem 0 0', fontSize: '0.75rem', color: 'var(--theme-text)', lineHeight: 1.45 }}>
-              <b>Your Action:</b> Review the proposed Kannada reading against the Greek and KJV text. Post linguistic observations in your discipline card below, or click <b>Confirm Review (Y)</b> if accurate.
-            </p>
-            <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.6875rem', color: 'var(--theme-text-muted)', flexWrap: 'wrap' }}>
-              <span><b>Next Stage:</b> Advances to Committee consensus once all 4 disciplines confirm.</span>
-              <span>•</span>
-              <span><b>Waiting On:</b> {pendingDisciplineSummary}</span>
-            </div>
-          </div>
-
-          {/* Engaging Live Team Deliberation Hub Header (Option A) */}
-          {renderDeliberationHubHeader()}
-
-          {/* 4 Distinct Discipline Cards with Strict Intra-Team Commenting (Option 1) */}
-          {renderAllDisciplineCards()}
-
-          {/* Committee Deliberation Card (Collapsible, Max-Height 280px) */}
-          {renderCommitteeCard()}
-
-          {/* Reference Mode Notice for Discipline Reviewer */}
-          {!isFinalized && verse.isReferenceOnly && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '0.5rem',
-                padding: '1rem',
-                backgroundColor: 'var(--theme-box-bg)',
-                borderRadius: '0.625rem',
-                border: '1px dashed var(--theme-border)',
-                color: 'var(--theme-text-muted)',
-                fontSize: '0.8125rem'
-              }}
-            >
-              <BookOpen size={16} color="var(--theme-text-muted)" />
-              <span>Viewing in Reference &amp; Study Mode. Review actions will activate once a worksheet for {currentBook} is created in Google Sheets.</span>
-            </div>
-          )}
-        </>
       )}
 
       {/* WhatsApp Link Banner */}
@@ -2487,11 +2776,9 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
         title={popoutData.title}
         verseRef={verse.verse}
         comments={
-          popoutData.disciplineKey === 'comm'
-            ? (verse.comments || []).filter((c) => c.authorRole.toLowerCase().includes('comm'))
-            : popoutData.disciplineKey
-              ? (verse.comments || []).filter((c) => c.authorRole.toLowerCase().includes(popoutData.disciplineKey!))
-              : disciplineComments
+          popoutData.disciplineKey
+            ? (verse.comments || []).filter((c) => matchesCommentDiscipline(c, popoutData.disciplineKey!))
+            : disciplineComments
         }
         currentUser={currentUser}
         activeRole={popoutData.roleLabel}
@@ -2511,7 +2798,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
         }}
         onSendComment={async () => {
           if (popoutData.disciplineKey === 'comm') {
-            await handleSendComment();
+            await handleSendComment('COMM');
           } else if (popoutData.disciplineKey) {
             await handleSendDisciplineComment(popoutData.disciplineKey, popoutData.roleKey);
           }
@@ -2534,9 +2821,9 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
           verseRef={verse.verse}
           actionType={impactConfig.actionType}
           stageTitle={impactConfig.stageTitle}
-          roleName={activeRole}
+          roleName={impactConfig.roleLabel}
           userName={currentUser.name}
-          commentText={commentText}
+          commentText={impactConfig.commentPreview}
           nextVerseRef={nextPendingVerse ? nextPendingVerse.verse.verse : null}
           onConfirmY={async () => {
             await impactConfig.onConfirm();

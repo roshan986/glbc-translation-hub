@@ -43,6 +43,15 @@ export const cleanDarkColorsFromHtml = (html?: string): string => {
           const isNeutral = Math.abs(r - g) < 25 && Math.abs(g - b) < 25;
           if (lum < 0.35 && isNeutral) return false;
         }
+        const rgbMatch = c.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+        if (rgbMatch) {
+          const r = parseInt(rgbMatch[1], 10);
+          const g = parseInt(rgbMatch[2], 10);
+          const b = parseInt(rgbMatch[3], 10);
+          const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+          const isNeutral = Math.abs(r - g) < 25 && Math.abs(g - b) < 25;
+          if (lum < 0.35 && isNeutral) return false;
+        }
       }
       return true;
     });
@@ -83,7 +92,8 @@ function preprocessLines(rawContent: string): string[] {
   const merged: string[] = [];
   for (let i = 0; i < rawLines.length; i++) {
     const cur = rawLines[i];
-    const textOnly = cur.replace(/<[^>]+>/g, '').trim();
+    const textOnly = cur.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim();
+    if (!textOnly) continue;
     const endsWithPipe = textOnly.endsWith('|');
 
     if (endsWithPipe && i + 1 < rawLines.length) {
@@ -120,8 +130,12 @@ export function parseDrafterComments(rawContent: string): ParsedDrafterContent {
     const nextLine = rawLines[i + 1];
 
     // Strip HTML to analyze text semantics
-    const textOnly = line.replace(/<[^>]+>/g, '').trim();
-    const nextTextOnly = nextLine ? nextLine.replace(/<[^>]+>/g, '').trim() : '';
+    const textOnly = line.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim();
+    if (!textOnly || textOnly.length === 0) {
+      i++;
+      continue;
+    }
+    const nextTextOnly = nextLine ? nextLine.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim() : '';
 
     const hasKannada = /[\u0C80-\u0CFF]/.test(textOnly);
     const nextIsEnglish =

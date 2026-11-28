@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import type { BookAnalytics, TeamMember } from '../types';
 import { X, ArrowUpRight, MessageCircle, ChevronDown, ChevronUp, Sparkles, CheckCircle2 } from 'lucide-react';
-import { generateWhatsAppLink } from '../services/api';
+import { generateWhatsAppLink } from '../utils/whatsapp';
 import { getSmartInitials, getRoleAvatarColor } from '../utils/userUtils';
+import { sanitizeEmailKey } from '../utils/approvalEngine';
 
 interface CoordinatorWhatsAppModalProps {
   analytics: BookAnalytics;
@@ -64,11 +65,72 @@ export const CoordinatorWhatsAppModal: React.FC<CoordinatorWhatsAppModalProps> =
     stageDescription = 'Active Pipeline: All stage queues currently on track';
   }
 
-  // Filter recommended team members matching active bottleneck roles
+  interface RolePendingBreakdown {
+    roleLabel: string;
+    count: number;
+  }
+
+  /**
+   * Groups pending verse counts per assigned role for a member so multi-role members
+   * never receive a misleading combined sum or a mismatched primary role label.
+   */
+  const getMemberRoleBreakdown = (member: TeamMember): RolePendingBreakdown[] => {
+    if (member.active === false) return [];
+    const memberKey = sanitizeEmailKey(member.email || member.name);
+    const discreteCounts = analytics.memberBottlenecks?.[memberKey];
+    const combinedRoles = Array.from(
+      new Set([...(member.roles || []), member.role].filter(Boolean))
+    );
+
+    const roleEntries: RolePendingBreakdown[] = [];
+    const seenStages = new Set<string>();
+
+    for (const rawRole of combinedRoles) {
+      const r = rawRole.toLowerCase();
+      if (r.includes('ortho') && !seenStages.has('ortho')) {
+        seenStages.add('ortho');
+        const c = discreteCounts ? (discreteCounts.ortho || 0) : bottlenecks.orthographic;
+        if (c > 0) roleEntries.push({ roleLabel: 'Orthographic Reviewer', count: c });
+      } else if ((r.includes('style') || r.includes('lang')) && !seenStages.has('style')) {
+        seenStages.add('style');
+        const c = discreteCounts ? (discreteCounts.style || 0) : bottlenecks.style;
+        if (c > 0) roleEntries.push({ roleLabel: 'Style & Language Reviewer', count: c });
+      } else if (r.includes('tech') && !seenStages.has('tech')) {
+        seenStages.add('tech');
+        const c = discreteCounts ? (discreteCounts.tech || 0) : bottlenecks.technical;
+        if (c > 0) roleEntries.push({ roleLabel: 'Technical Reviewer', count: c });
+      } else if (r.includes('theo') && !seenStages.has('theo')) {
+        seenStages.add('theo');
+        const c = discreteCounts ? (discreteCounts.theo || 0) : bottlenecks.theological;
+        if (c > 0) roleEntries.push({ roleLabel: 'Theological Reviewer', count: c });
+      } else if (r.includes('comm') && !seenStages.has('comm')) {
+        seenStages.add('comm');
+        const c = discreteCounts
+          ? (discreteCounts.comm || 0)
+          : (bottlenecks.committee || stages.awaitingCommittee);
+        if (c > 0) roleEntries.push({ roleLabel: 'Committee', count: c });
+      } else if ((r.includes('final') || r.includes('edit')) && !seenStages.has('final')) {
+        seenStages.add('final');
+        const c = discreteCounts
+          ? (discreteCounts.final || 0)
+          : (bottlenecks.finalEditor || stages.needsFinal);
+        if (c > 0) roleEntries.push({ roleLabel: 'Final Editor', count: c });
+      } else if (r.includes('draft') && !seenStages.has('drafter')) {
+        seenStages.add('drafter');
+        if (stages.notStarted > 0 && targetRoles.includes('drafter')) {
+          roleEntries.push({ roleLabel: 'Drafter', count: stages.notStarted });
+        }
+      }
+    }
+
+    return roleEntries;
+  };
+
+  // Filter recommended team members matching active bottleneck roles with role-grouped pending > 0
   const isMemberTargeted = (m: TeamMember): boolean => {
     if (m.active === false) return false;
     const combinedRoles = [...(m.roles || []), m.role].map((r) => r.toLowerCase());
-    return targetRoles.some((tr) => {
+    const matchesStageRole = targetRoles.some((tr) => {
       return combinedRoles.some((r) => {
         if (tr === 'drafter') return r.includes('drafter');
         if (tr === 'tech') return r.includes('tech');
@@ -80,21 +142,12 @@ export const CoordinatorWhatsAppModal: React.FC<CoordinatorWhatsAppModalProps> =
         return false;
       });
     });
-  };
+    if (!matchesStageRole) return false;
 
-  const getMemberPendingCount = (member: TeamMember): number => {
-    if (member.active === false) return 0;
-    const combinedRoles = [...(member.roles || []), member.role].map((r) => r.toLowerCase());
-    let maxPending = 0;
-    for (const r of combinedRoles) {
-      if (r.includes('ortho')) maxPending = Math.max(maxPending, bottlenecks.orthographic);
-      if (r.includes('style') || r.includes('lang')) maxPending = Math.max(maxPending, bottlenecks.style);
-      if (r.includes('tech')) maxPending = Math.max(maxPending, bottlenecks.technical);
-      if (r.includes('theo')) maxPending = Math.max(maxPending, bottlenecks.theological);
-      if (r.includes('comm')) maxPending = Math.max(maxPending, bottlenecks.committee || stages.awaitingCommittee);
-      if (r.includes('final') || r.includes('edit')) maxPending = Math.max(maxPending, bottlenecks.finalEditor || stages.needsFinal);
+    if (analytics.memberBottlenecks) {
+      return getMemberRoleBreakdown(m).length > 0;
     }
-    return maxPending;
+    return true;
   };
 
   const activeTeam = team.filter((m) => m.active !== false);
@@ -243,14 +296,24 @@ export const CoordinatorWhatsAppModal: React.FC<CoordinatorWhatsAppModalProps> =
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
               {displayRecommended.map((member) => {
-                const pending = getMemberPendingCount(member);
-                const statusNotice = pending > 0 ? `${pending} verses awaiting confirm` : 'Awaiting Stage Review';
+                const breakdown = getMemberRoleBreakdown(member);
+                const roleDisplay = breakdown.length > 0
+                  ? breakdown.map((b) => `${b.roleLabel}: ${b.count} pending`).join(' · ')
+                  : ((member.roles && member.roles.length > 0) ? member.roles.join(', ') : member.role);
+                const roleNeeded = breakdown.length > 0
+                  ? breakdown.map((b) => b.roleLabel).join(', ')
+                  : member.role;
+                const statusNotice = breakdown.length === 1
+                  ? `${breakdown[0].count} verse(s) awaiting ${breakdown[0].roleLabel}`
+                  : breakdown.length > 1
+                  ? breakdown.map((b) => `${b.roleLabel} (${b.count} pending)`).join(', ')
+                  : 'Awaiting Stage Review';
                 const link = generateWhatsAppLink(
                   member.phone,
                   'Active Queue',
                   book,
                   statusNotice,
-                  member.role,
+                  roleNeeded,
                   member.name
                 );
 
@@ -274,7 +337,7 @@ export const CoordinatorWhatsAppModal: React.FC<CoordinatorWhatsAppModalProps> =
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <span className={`avatar small ${getRoleAvatarColor(member.role)}`}>
+                      <span className={`avatar small ${getRoleAvatarColor(roleNeeded)}`}>
                         {getSmartInitials(member.name)}
                       </span>
                       <div>
@@ -282,7 +345,7 @@ export const CoordinatorWhatsAppModal: React.FC<CoordinatorWhatsAppModalProps> =
                           {member.name}
                         </b>
                         <small style={{ fontSize: '0.6875rem', color: '#059669', fontWeight: 600 }}>
-                          {member.role}{pending > 0 ? ` · ${pending} pending` : ''}
+                          {roleDisplay}
                         </small>
                       </div>
                     </div>
@@ -371,7 +434,7 @@ export const CoordinatorWhatsAppModal: React.FC<CoordinatorWhatsAppModalProps> =
                               {member.name}
                             </b>
                             <small style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
-                              {member.role}
+                              {member.roles && member.roles.length > 0 ? member.roles.join(', ') : member.role}
                             </small>
                           </div>
                         </div>

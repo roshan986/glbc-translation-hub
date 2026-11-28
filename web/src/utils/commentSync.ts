@@ -1,4 +1,4 @@
-import type { CommentItem, VerseReviews, ReviewerRole } from '../types';
+import type { CommentItem, VerseReviews, ReviewerRole, DisciplineKey } from '../types';
 
 interface DisciplineConfig {
   key: keyof VerseReviews;
@@ -54,19 +54,22 @@ export function parseAllReviewsToComments(reviews?: Partial<VerseReviews>, verse
 
         comments.push({
           id: `${verseRef}-${disc.key}-${i}`,
+          discipline: disc.key === 'conclusion' ? 'comm' : disc.key,
           authorName,
           authorRole: disc.roleName,
           avatarColor: disc.avatarColor,
           timeAgo: 'Saved in Sheet',
           text,
-          isApproval
+          isApproval,
+          approvalStatus: isApproval ? 'Y' : undefined
         });
       } else {
         let blockText = block.replace(/^\[Request Edit\]\s*[-–:]?\s*/i, '').trim();
-        // Direct sheet entry without author name prefix (e.g. "test")
+        // Direct sheet entry without author name prefix (VULN-01: never fabricate initials like "SR")
         comments.push({
           id: `${verseRef}-${disc.key}-${i}`,
-          authorName: `${disc.roleName}`,
+          discipline: disc.key === 'conclusion' ? 'comm' : disc.key,
+          authorName: 'Direct Sheet Entry (Unattributed)',
           authorRole: disc.roleName,
           avatarColor: disc.avatarColor,
           timeAgo: 'Direct Sheet Entry',
@@ -92,4 +95,26 @@ export function roleToReviewKey(role: ReviewerRole): keyof VerseReviews {
     case 'FINAL': return 'final';
     default: return 'tech';
   }
+}
+
+/**
+ * Matches a CommentItem to a discipline using the structured Firestore `discipline` field first,
+ * falling back to role-name string matching only for legacy un-migrated comments.
+ */
+export function matchesCommentDiscipline(
+  comment: CommentItem | undefined,
+  discKey: DisciplineKey | 'final'
+): boolean {
+  if (!comment) return false;
+  if (comment.discipline) {
+    return comment.discipline === discKey;
+  }
+  const r = String(comment.authorRole || '').toLowerCase();
+  if (discKey === 'tech') return r.includes('tech');
+  if (discKey === 'style') return r.includes('style') || r.includes('lang');
+  if (discKey === 'ortho') return r.includes('ortho');
+  if (discKey === 'theo') return r.includes('theo');
+  if (discKey === 'comm') return r.includes('comm');
+  if (discKey === 'final') return r.includes('final');
+  return false;
 }
