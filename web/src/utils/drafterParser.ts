@@ -6,16 +6,36 @@ export interface ParsedDrafterContent {
   totalNotesCount: number;
 }
 
-// Clean trailing empty breaks, whitespace, and empty spans from imported sheet text
+// Clean trailing empty breaks, dark neutral colors, and convert highlight background-colors into bold colored letters
 export const cleanDarkColorsFromHtml = (html?: string): string => {
   if (!html) return '';
-  return html.replace(/<span([^>]*?)style=(["'])(.*?)\2([^>]*?)>/gi, (match, before, quote, styleStr, after) => {
-    const styles = styleStr.split(';').map((s) => s.trim()).filter(Boolean);
-    const filteredStyles = styles.filter((s) => {
+  return html.replace(/<span([^>]*?)style=(["'])(.*?)\2([^>]*?)>/gi, (_match, before, quote, styleStr, after) => {
+    const styles = styleStr.split(';').map((s: string) => s.trim()).filter(Boolean);
+    let bgHighlight: string | null = null;
+    let hasBold = false;
+
+    const filteredStyles = styles.filter((s: string) => {
       const parts = s.split(':');
-      if (parts[0].trim().toLowerCase() === 'color') {
-        const val = parts.slice(1).join(':').trim();
-        const c = val.toLowerCase();
+      const prop = parts[0].trim().toLowerCase();
+      const val = parts.slice(1).join(':').trim();
+      const c = val.toLowerCase();
+
+      if (prop === 'font-weight' && (c === 'bold' || parseInt(c, 10) >= 600)) {
+        hasBold = true;
+      }
+
+      if (prop === 'background-color') {
+        if (c && c !== 'transparent' && c !== '#ffffff' && c !== '#fff' && c !== 'white') {
+          bgHighlight = val;
+        }
+        return false;
+      }
+
+      if (prop === 'padding' || prop === 'border-radius') {
+        return false;
+      }
+
+      if (prop === 'color') {
         if (
           c === '#000' ||
           c === '#000000' ||
@@ -56,6 +76,16 @@ export const cleanDarkColorsFromHtml = (html?: string): string => {
       return true;
     });
 
+    if (bgHighlight) {
+      const hasExplicitColor = filteredStyles.some((s: string) => s.split(':')[0].trim().toLowerCase() === 'color');
+      if (!hasExplicitColor) {
+        filteredStyles.unshift(`color: ${bgHighlight}`);
+      }
+      if (!hasBold) {
+        filteredStyles.push('font-weight: 700');
+      }
+    }
+
     if (filteredStyles.length === 0) {
       const restAttrs = (before + ' ' + after).trim();
       return restAttrs ? `<span ${restAttrs}>` : '<span>';
@@ -83,8 +113,29 @@ export const trimReadingText = (text?: string): string => {
  * Preprocesses lines by merging wrapped lines where a pipe '|' was placed at line break,
  * or where multiple Kannada sub-lines precede an English line.
  */
+function normalizeStoredTablesToLines(rawContent: string): string {
+  if (!/<table\b/i.test(rawContent)) return rawContent;
+  return rawContent.replace(/(?:<div[^>]*parsed-import-table[^>]*>\s*)?<table[^>]*>([\s\S]*?)<\/table>(?:\s*<\/div>)?/gi, (_tblMatch, tblBody) => {
+    const rowLines: string[] = [];
+    const trMatches = tblBody.match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || [];
+    for (const tr of trMatches) {
+      const cells: string[] = [];
+      const tdMatches = tr.match(/<t[dh][^>]*>[\s\S]*?<\/t[dh]>/gi) || [];
+      for (const td of tdMatches) {
+        const inner = td.replace(/^<t[dh][^>]*>|<\/t[dh]>$/gi, '').trim();
+        if (inner) cells.push(inner);
+      }
+      if (cells.length > 0) {
+        rowLines.push(cells.join(' | '));
+      }
+    }
+    return '<br/>' + rowLines.join('<br/>') + '<br/>';
+  });
+}
+
 function preprocessLines(rawContent: string): string[] {
-  const rawLines = rawContent
+  const normalized = normalizeStoredTablesToLines(rawContent);
+  const rawLines = normalized
     .split(/<br\s*\/?>|\n/gi)
     .map((l) => l.trim())
     .filter(Boolean);

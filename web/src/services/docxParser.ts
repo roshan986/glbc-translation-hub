@@ -3,7 +3,7 @@ import type { ParsedImportVerse, WordPair, InvestigationNote, VerseItem, RichTex
 
 /**
  * Standard Word XML highlight color map
- * Pure 1:1 conversion matching Microsoft Word / Google Docs authentic highlighter RGB values
+ * Converted to vibrant foreground text + bold matching Apps Script (03_DocImport_And_Templates.gs)
  */
 const HIGHLIGHT_COLOR_MAP: Record<string, string> = {
   yellow: '#ffff00',
@@ -12,15 +12,15 @@ const HIGHLIGHT_COLOR_MAP: Record<string, string> = {
   magenta: '#ff00ff',
   blue: '#00b0f0',
   red: '#ff0000',
-  darkBlue: '#00008b',
-  darkCyan: '#008b8b',
-  darkGreen: '#006400',
-  darkMagenta: '#8b008b',
-  darkRed: '#8b0000',
-  darkYellow: '#808000',
-  darkGray: '#808080',
-  lightGray: '#c0c0c0',
-  black: '#000000'
+  darkblue: '#3b82f6',
+  darkcyan: '#06b6d4',
+  darkgreen: '#16a34a',
+  darkmagenta: '#d946ef',
+  darkred: '#ef4444',
+  darkyellow: '#eab308',
+  darkgray: '#94a3b8',
+  lightgray: '#cbd5e1',
+  black: '#94a3b8'
 };
 
 interface TextRun {
@@ -37,7 +37,52 @@ interface ParsedBlock {
   html: string;
   runs?: TextRun[];
   tableRows?: string[][];
+  tableCellHtmls?: string[][];
   tableRuns?: TextRun[][][];
+}
+
+function isToggleEnabled(el?: Element): boolean {
+  if (!el) return false;
+  const val = (el.getAttribute('w:val') || '').toLowerCase();
+  return val !== '0' && val !== 'false' && val !== 'off';
+}
+
+function runsToHtml(runs: TextRun[]): string {
+  let html = '';
+  for (const r of runs) {
+    if (!r.text) continue;
+    // Match Apps Script behavior: convert highlight into bold foreground text color (no neon highlight box)
+    const effectiveColor = r.highlight || r.color;
+    const effectiveBold = r.isBold || Boolean(r.highlight);
+    let spanStyle = '';
+    if (effectiveColor) spanStyle += `color: ${effectiveColor};`;
+    if (effectiveBold) spanStyle += 'font-weight: 700;';
+    if (r.isItalic) spanStyle += 'font-style: italic;';
+
+    const escaped = escapeHtml(r.text);
+    html += spanStyle ? `<span style="${spanStyle}">${escaped}</span>` : escaped;
+  }
+  return html;
+}
+
+function sliceRuns(runs: TextRun[], skipChars: number): TextRun[] {
+  if (skipChars <= 0) return runs;
+  const out: TextRun[] = [];
+  let charsSeen = 0;
+  for (const r of runs) {
+    if (charsSeen + r.text.length <= skipChars) {
+      charsSeen += r.text.length;
+      continue;
+    }
+    if (charsSeen < skipChars) {
+      const needed = r.text.substring(skipChars - charsSeen);
+      charsSeen = skipChars;
+      if (needed) out.push({ ...r, text: needed });
+    } else {
+      out.push(r);
+    }
+  }
+  return out;
 }
 
 /**
@@ -103,8 +148,8 @@ function parseParagraph(pEl: Element): ParsedBlock {
     let highlight: string | undefined;
 
     if (rPr) {
-      if (rPr.getElementsByTagName('w:b').length > 0) isBold = true;
-      if (rPr.getElementsByTagName('w:i').length > 0) isItalic = true;
+      if (isToggleEnabled(rPr.getElementsByTagName('w:b')[0])) isBold = true;
+      if (isToggleEnabled(rPr.getElementsByTagName('w:i')[0])) isItalic = true;
 
       const colorEl = rPr.getElementsByTagName('w:color')[0];
       if (colorEl) {
@@ -118,19 +163,32 @@ function parseParagraph(pEl: Element): ParsedBlock {
 
       const hlEl = rPr.getElementsByTagName('w:highlight')[0];
       if (hlEl) {
-        const hVal = hlEl.getAttribute('w:val');
-        if (hVal && hVal !== 'none' && HIGHLIGHT_COLOR_MAP[hVal]) {
-          highlight = HIGHLIGHT_COLOR_MAP[hVal];
+        const hVal = (hlEl.getAttribute('w:val') || '').trim();
+        const hKey = hVal.toLowerCase();
+        if (hKey && hKey !== 'none') {
+          if (HIGHLIGHT_COLOR_MAP[hKey]) {
+            highlight = HIGHLIGHT_COLOR_MAP[hKey];
+          } else if (/^#?[0-9a-f]{6}$/i.test(hVal)) {
+            highlight = hVal.startsWith('#') ? hVal : `#${hVal}`;
+          }
         }
       }
 
-      // Also support Word background shading (<w:shd w:fill="...">) used by Google Docs / Word exports
+      // Also support Word background shading (<w:shd w:fill="..."> / solid w:color) used by Google Docs / Word exports
       if (!highlight) {
         const shdEl = rPr.getElementsByTagName('w:shd')[0];
         if (shdEl) {
-          const fill = (shdEl.getAttribute('w:fill') || '').toLowerCase();
-          if (fill && fill !== 'auto' && fill !== 'ffffff' && fill !== 'none') {
-            highlight = fill.startsWith('#') ? fill : `#${fill}`;
+          const shdVal = (shdEl.getAttribute('w:val') || '').toLowerCase();
+          const rawFill = (shdEl.getAttribute('w:fill') || '').toLowerCase();
+          const rawShdColor = (shdEl.getAttribute('w:color') || '').toLowerCase();
+          const cand =
+            rawFill && !['auto', 'ffffff', 'none'].includes(rawFill)
+              ? rawFill
+              : shdVal === 'solid' && rawShdColor && !['auto', 'ffffff', '000000', 'none'].includes(rawShdColor)
+              ? rawShdColor
+              : '';
+          if (cand) {
+            highlight = cand.startsWith('#') ? cand : `#${cand}`;
           }
         }
       }
@@ -138,21 +196,9 @@ function parseParagraph(pEl: Element): ParsedBlock {
 
     runs.push({ text: runText, isBold, isItalic, color, highlight });
     fullText += runText;
-
-    // Build 1:1 HTML representation keeping font color AND background highlight distinct
-    let spanStyle = '';
-    if (color) spanStyle += `color: ${color};`;
-    if (highlight) spanStyle += `background-color: ${highlight}; color: ${color || '#111827'}; padding: 0 2px; border-radius: 2px;`;
-    if (isBold) spanStyle += 'font-weight: 700;';
-    if (isItalic) spanStyle += 'font-style: italic;';
-
-    const escaped = escapeHtml(runText);
-    if (spanStyle) {
-      fullHtml += `<span style="${spanStyle}">${escaped}</span>`;
-    } else {
-      fullHtml += escaped;
-    }
   }
+
+  fullHtml = runsToHtml(runs);
 
   return {
     type: 'paragraph',
@@ -164,16 +210,17 @@ function parseParagraph(pEl: Element): ParsedBlock {
 
 function parseTable(tblEl: Element): ParsedBlock {
   const tableRows: string[][] = [];
+  const tableCellHtmls: string[][] = [];
   const tableRuns: TextRun[][][] = [];
-  let tableText = '';
-  let tableHtml = '<div class="parsed-import-table"><table style="border-collapse: collapse; width: 100%; margin: 6px 0;">';
+  const rowTextLines: string[] = [];
+  const rowHtmlLines: string[] = [];
 
   const trEls = tblEl.getElementsByTagName('w:tr');
   for (let r = 0; r < trEls.length; r++) {
     const trEl = trEls[r];
     const rowCells: string[] = [];
+    const rowCellHtml: string[] = [];
     const rowRuns: TextRun[][] = [];
-    tableHtml += '<tr>';
 
     const tcEls = trEl.getElementsByTagName('w:tc');
     for (let c = 0; c < tcEls.length; c++) {
@@ -194,22 +241,28 @@ function parseTable(tblEl: Element): ParsedBlock {
         if (parsedP.runs) cellRuns.push(...parsedP.runs);
       }
 
-      rowCells.push(cellText.trim());
+      const trimmedText = cellText.trim();
+      const trimmedHtml = cellHtml.trim() || escapeHtml(trimmedText);
+      rowCells.push(trimmedText);
+      rowCellHtml.push(trimmedHtml);
       rowRuns.push(cellRuns);
-      tableHtml += `<td style="border: 1px solid #cbd5e1; padding: 4px 8px; font-size: 0.8125rem;">${cellHtml || escapeHtml(cellText.trim())}</td>`;
     }
     tableRows.push(rowCells);
+    tableCellHtmls.push(rowCellHtml);
     tableRuns.push(rowRuns);
-    tableText += rowCells.join(' | ') + '\n';
-    tableHtml += '</tr>';
+
+    if (rowCells.some(Boolean)) {
+      rowTextLines.push(rowCells.join(' | '));
+      rowHtmlLines.push(rowCellHtml.join(' | '));
+    }
   }
-  tableHtml += '</table></div>';
 
   return {
     type: 'table',
-    text: tableText.trim(),
-    html: tableHtml,
+    text: rowTextLines.join('\n'),
+    html: rowHtmlLines.join('<br/>'),
     tableRows,
+    tableCellHtmls,
     tableRuns
   };
 }
@@ -309,32 +362,16 @@ export function groupBlocksIntoVerses(
 
     const addParagraphRuns = (targetRuns: RichTextRunPayload[], b: ParsedBlock, skipChars = 0) => {
       if (b.runs && b.runs.length > 0) {
-        let charsSkipped = 0;
-        for (const r of b.runs) {
-          if (charsSkipped + r.text.length <= skipChars) {
-            charsSkipped += r.text.length;
-            continue;
-          } else if (charsSkipped < skipChars) {
-            const needed = r.text.substring(skipChars - charsSkipped);
-            charsSkipped = skipChars;
-            if (needed) {
-              targetRuns.push({
-                text: needed,
-                color: r.color || null,
-                highlight: r.highlight || null,
-                bold: r.isBold || false,
-                italic: r.isItalic || false
-              });
-            }
-          } else {
-            targetRuns.push({
-              text: r.text,
-              color: r.color || null,
-              highlight: r.highlight || null,
-              bold: r.isBold || false,
-              italic: r.isItalic || false
-            });
-          }
+        for (const r of sliceRuns(b.runs, skipChars)) {
+          // Match Apps Script: map highlight to foreground color + bold
+          const effectiveColor = r.highlight || r.color || null;
+          targetRuns.push({
+            text: r.text,
+            color: effectiveColor,
+            highlight: r.highlight || null,
+            bold: r.isBold || Boolean(r.highlight),
+            italic: r.isItalic || false
+          });
         }
       } else if (b.text) {
         const needed = b.text.substring(skipChars).trim();
@@ -342,6 +379,16 @@ export function groupBlocksIntoVerses(
           targetRuns.push({ text: needed, color: null, bold: false, italic: false });
         }
       }
+    };
+
+    const getSlicedHtml = (b: ParsedBlock, skipChars = 0): string => {
+      if (skipChars > 0 && b.runs && b.runs.length > 0) {
+        return runsToHtml(sliceRuns(b.runs, skipChars));
+      }
+      if (skipChars > 0) {
+        return escapeHtml(b.text.substring(skipChars).trim());
+      }
+      return b.html;
     };
 
     for (const b of group.blocks) {
@@ -369,7 +416,7 @@ export function groupBlocksIntoVerses(
             proposedRuns.push({ text: '\n', color: null, bold: false, italic: false });
           }
           addParagraphRuns(proposedRuns, b, skipLen);
-          proposedHtml += (proposedHtml ? '<br/>' : '') + b.html;
+          proposedHtml += (proposedHtml ? '<br/>' : '') + getSlicedHtml(b, skipLen);
         }
         continue;
       } else if (lower.includes('drafter comments') || lower.includes('comments:') || lower.includes('investigation') || lower.includes('back-translation')) {
@@ -382,41 +429,53 @@ export function groupBlocksIntoVerses(
             drafterCmtRuns.push({ text: '\n\n', color: null, bold: false, italic: false });
           }
           addParagraphRuns(drafterCmtRuns, b, skipLen);
-          drafterCmtHtml += (drafterCmtHtml ? '<br/><br/>' : '') + b.html;
+          drafterCmtHtml += (drafterCmtHtml ? '<br/><br/>' : '') + getSlicedHtml(b, skipLen);
         }
         continue;
       }
 
       if (b.type === 'table') {
-        // Table in Drafter Comments (Standard 2-row back translation)
+        // Table in Drafter Comments (2-row Kannada/English pairs across all rows, matching Apps Script)
         if (b.tableRows && b.tableRows.length >= 2) {
-          const row1 = b.tableRows[0];
-          const row2 = b.tableRows[1];
-          for (let col = 0; col < Math.min(row1.length, row2.length); col++) {
-            const k = row1[col]?.trim();
-            const e = row2[col]?.trim();
-            if (k || e) {
-              wordPairs.push({ kannada: k || '', english: e || '' });
+          for (let r = 0; r + 1 < b.tableRows.length; r += 2) {
+            const row1 = b.tableRows[r];
+            const row2 = b.tableRows[r + 1];
+            const htmlRow1 = b.tableCellHtmls?.[r] || [];
+            const htmlRow2 = b.tableCellHtmls?.[r + 1] || [];
+            for (let col = 0; col < Math.min(row1.length, row2.length); col++) {
+              const k = row1[col]?.trim();
+              const e = row2[col]?.trim();
+              if (k || e) {
+                wordPairs.push({
+                  kannada: k || '',
+                  english: e || '',
+                  kannadaHtml: htmlRow1[col] || undefined,
+                  englishHtml: htmlRow2[col] || undefined
+                });
+              }
             }
           }
         }
         if (drafterCmtRuns.length > 0) {
           drafterCmtRuns.push({ text: '\n\n', color: null, bold: false, italic: false });
         }
-        drafterCmtHtml += (drafterCmtHtml ? '<br/>' : '') + b.html;
+        if (b.html) {
+          drafterCmtHtml += (drafterCmtHtml ? '<br/><br/>' : '') + b.html;
+        }
 
-        // Add table runs with ' | ' delimiters exactly matching Google Sheets menu
+        // Add table runs with ' | ' delimiters matching Apps Script 03_DocImport_And_Templates.gs
         if (b.tableRuns && b.tableRuns.length > 0) {
           for (let r = 0; r < b.tableRuns.length; r++) {
             const rowRun = b.tableRuns[r];
             for (let c = 0; c < rowRun.length; c++) {
               const cellRuns = rowRun[c];
               for (const cr of cellRuns) {
+                const effectiveColor = cr.highlight || cr.color || null;
                 drafterCmtRuns.push({
                   text: cr.text,
-                  color: cr.color || null,
+                  color: effectiveColor,
                   highlight: cr.highlight || null,
-                  bold: cr.isBold || false,
+                  bold: cr.isBold || Boolean(cr.highlight),
                   italic: cr.isItalic || false
                 });
               }
