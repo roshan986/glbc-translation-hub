@@ -291,6 +291,43 @@ async function commitBatchResilient(batch: WriteBatch): Promise<{ queuedOffline:
   return { queuedOffline: false };
 }
 
+const prefetchedBooks = new Set<string>();
+
+/**
+ * Silently warms Firestore IndexedDB cache for all initialized translation books
+ * (verses + comment threads across all chapters) when online, so desktop browsers
+ * and phones have every chapter ready offline even before opening them.
+ */
+export async function prefetchActiveBooksToOfflineCache(bookNames: string[]): Promise<void> {
+  if (!db || isBrowserOffline()) return;
+  const targets = bookNames.filter((b) => b && !prefetchedBooks.has(bookIdFromName(b)));
+  if (targets.length === 0) return;
+
+  for (const bookName of targets) {
+    if (isBrowserOffline()) break;
+    const bookId = bookIdFromName(bookName);
+    prefetchedBooks.add(bookId);
+    try {
+      await getDoc(doc(db, 'books', bookId));
+      const versesSnap = await getDocs(collection(db, 'books', bookId, 'verses'));
+      // Warm comment threads in small parallel batches
+      const batchSize = 8;
+      for (let i = 0; i < versesSnap.docs.length; i += batchSize) {
+        if (isBrowserOffline()) break;
+        const slice = versesSnap.docs.slice(i, i + batchSize);
+        await Promise.all(
+          slice.map((vDoc) =>
+            getDocs(collection(db!, 'books', bookId, 'verses', vDoc.id, 'comments')).catch(() => null)
+          )
+        );
+      }
+    } catch (err) {
+      prefetchedBooks.delete(bookId);
+      console.warn(`Background offline prefetch notice for ${bookName}:`, err);
+    }
+  }
+}
+
 export async function fetchFirestoreBooks(): Promise<string[]> {
   if (!db) return ['Romans'];
   const snap = await getDocsResilient(collection(db, 'books'));

@@ -227,6 +227,9 @@ export function getBookTotalVerses(bookName: string): number {
   return meta ? meta.versesCount : 433;
 }
 
+const KJV_OFFLINE_CACHE_NAME = 'glbc-kjv-offline-v1';
+let kjvWarmStarted = false;
+
 /**
  * Loads an entire book from the local static /kjv/<slug>.json
  * Returns { [chapterNum]: { [verseNum]: "verse text" } }
@@ -237,39 +240,92 @@ export async function loadKjvBook(bookName: string): Promise<Record<number, Reco
     return bookCache[slug];
   }
 
-  // 1. Fetch from local static JSON bundle (/kjv/<slug>.json)
+  const assetUrl = `/kjv/${slug}.json`;
+
+  // 1. Fetch from local static JSON bundle (/kjv/<slug>.json) or Service Worker / CacheStorage
   try {
-    const res = await fetch(`/kjv/${slug}.json`);
+    const res = await fetch(assetUrl);
     if (res.ok) {
       const data = await res.json();
       bookCache[slug] = data;
       return data;
     }
   } catch (localErr) {
-    console.warn(`Local fetch failed for /kjv/${slug}.json, will try fallback:`, localErr);
+    console.warn(`Local fetch failed for ${assetUrl}, checking CacheStorage:`, localErr);
   }
 
-  // 2. Fallback to public GitHub archive if running outside standard path
-  try {
-    const fallbackRes = await fetch(`https://raw.githubusercontent.com/thiagobodruk/bible/master/json/en_kjv.json`);
-    const allBooks = await fallbackRes.json();
-    const found = allBooks.find((b: { name: string }) => getBookSlug(b.name) === slug);
-    if (found && Array.isArray(found.chapters)) {
-      const bookData: Record<number, Record<number, string>> = {};
-      for (let c = 0; c < found.chapters.length; c++) {
-        bookData[c + 1] = {};
-        for (let v = 0; v < found.chapters[c].length; v++) {
-          bookData[c + 1][v + 1] = found.chapters[c][v];
-        }
+  // 2. Explicit CacheStorage fallback (covers desktop browser / dev mode when offline)
+  if (typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      const cachedRes = await window.caches.match(assetUrl);
+      if (cachedRes && cachedRes.ok) {
+        const data = await cachedRes.json();
+        bookCache[slug] = data;
+        return data;
       }
-      bookCache[slug] = bookData;
-      return bookData;
+    } catch {}
+  }
+
+  // 3. Fallback to public GitHub archive if online and running outside standard path
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    try {
+      const fallbackRes = await fetch(`https://raw.githubusercontent.com/thiagobodruk/bible/master/json/en_kjv.json`);
+      const allBooks = await fallbackRes.json();
+      const found = allBooks.find((b: { name: string }) => getBookSlug(b.name) === slug);
+      if (found && Array.isArray(found.chapters)) {
+        const bookData: Record<number, Record<number, string>> = {};
+        for (let c = 0; c < found.chapters.length; c++) {
+          bookData[c + 1] = {};
+          for (let v = 0; v < found.chapters[c].length; v++) {
+            bookData[c + 1][v + 1] = found.chapters[c][v];
+          }
+        }
+        bookCache[slug] = bookData;
+        return bookData;
+      }
+    } catch (fallbackErr) {
+      console.error('All KJV fetch sources failed:', fallbackErr);
     }
-  } catch (fallbackErr) {
-    console.error('All KJV fetch sources failed:', fallbackErr);
   }
 
   return {};
+}
+
+/**
+ * Background-caches all 66 canonical /kjv/*.json files in CacheStorage whenever
+ * no Service Worker controller is active (e.g. desktop dev browser or first visit
+ * before SW activation), so all 66 books work offline without opening each one first.
+ */
+export async function warmKjvOfflineCache(): Promise<void> {
+  if (kjvWarmStarted) return;
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  // Production PWA Service Worker already precaches all 67 /kjv/*.json files
+  if ('serviceWorker' in navigator && navigator.serviceWorker.controller) return;
+
+  kjvWarmStarted = true;
+  try {
+    const cache = await window.caches.open(KJV_OFFLINE_CACHE_NAME);
+    const batchSize = 6;
+    for (let i = 0; i < CANONICAL_BOOKS.length; i += batchSize) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+      const slice = CANONICAL_BOOKS.slice(i, i + batchSize);
+      await Promise.all(
+        slice.map(async (book) => {
+          const url = `/kjv/${book.slug}.json`;
+          try {
+            const existing = await cache.match(url);
+            if (!existing) {
+              const res = await fetch(url);
+              if (res.ok) await cache.put(url, res);
+            }
+          } catch {}
+        })
+      );
+    }
+  } catch (err) {
+    console.warn('KJV offline cache warm-up skipped:', err);
+  }
 }
 
 /**

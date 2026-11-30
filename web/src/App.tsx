@@ -52,6 +52,7 @@ import {
   fetchFirestoreAnalytics,
   subscribeFirestoreAnalytics,
   initFirestoreBook,
+  prefetchActiveBooksToOfflineCache,
   submitFirestoreReview,
   submitFirestoreFinal,
   unlockFirestoreFinalVerse,
@@ -66,7 +67,7 @@ import { roleToReviewKey } from './utils/commentSync';
 import { computeVerseApprovals, formatApprovalSignature, isMemberScopedToVerse, sanitizeEmailKey } from './utils/approvalEngine';
 import { getVerseKey, hasDrafterProposal, isVerseMissingDraft } from './utils/verseKey';
 import { showToast } from './utils/toast';
-import { getBookTotalVerses } from './services/kjvService';
+import { getBookTotalVerses, warmKjvOfflineCache } from './services/kjvService';
 import { Eye, BarChart3, Sliders, WifiOff, RefreshCw } from 'lucide-react';
 
 interface AppContentProps {
@@ -341,13 +342,25 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     return false;
   };
 
-  // Real-time Cloud Firestore initialized-books list (`books/*`)
+  // Real-time Cloud Firestore initialized-books list (`books/*`) + background offline warm-up
   useEffect(() => {
     if (backendMode !== 'firestore' || !authUser) return;
+    let warmTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubBooks = subscribeFirestoreBooks((liveBooks) => {
-      setBooks(liveBooks.length > 0 ? liveBooks : ['Romans']);
+      const resolvedBooks = liveBooks.length > 0 ? liveBooks : ['Romans'];
+      setBooks(resolvedBooks);
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        if (warmTimer) clearTimeout(warmTimer);
+        warmTimer = setTimeout(() => {
+          void warmKjvOfflineCache();
+          void prefetchActiveBooksToOfflineCache(resolvedBooks);
+        }, 1500);
+      }
     });
-    return () => unsubBooks();
+    return () => {
+      unsubBooks();
+      if (warmTimer) clearTimeout(warmTimer);
+    };
   }, [backendMode, authUser]);
 
   // Real-time Cloud Firestore chapter subscription (FMR-11)
