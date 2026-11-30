@@ -188,7 +188,7 @@ ${finalReadingText || activeVerse.proposed}
           <div>
             <h2 className="chamber-title">Final Editor Sign-off &amp; Lock Studio</h2>
             <p className="chamber-subtitle">
-              Authoritative final reading sign-off, canonical locking, and Google Sheets row protection.
+              Authoritative final reading sign-off, canonical locking, and verse protection.
             </p>
           </div>
         </div>

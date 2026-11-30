@@ -2,7 +2,9 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromCache,
   getDocs,
+  getDocsFromCache,
   setDoc,
   addDoc,
   updateDoc,
@@ -15,7 +17,13 @@ import {
   writeBatch,
   serverTimestamp,
   Timestamp,
-  deleteField
+  deleteField,
+  type DocumentReference,
+  type DocumentData,
+  type DocumentSnapshot,
+  type Query,
+  type QuerySnapshot,
+  type WriteBatch
 } from 'firebase/firestore';
 import { db } from './firebase';
 import type {
@@ -116,17 +124,28 @@ function formatFirestoreTimestamp(ts: unknown): string {
 }
 
 export function getBackendMode(): 'firestore' | 'sheets' {
-  if (typeof window === 'undefined') return db ? 'firestore' : 'sheets';
-  const stored = localStorage.getItem('glbc_backend_mode');
-  if (stored === 'sheets') return 'sheets';
-  if (stored === 'firestore') return 'firestore';
-  return db ? 'firestore' : 'sheets';
+  if (db) {
+    // Enforce Firebase Cloud Firestore exclusively whenever Firebase is configured.
+    // Purge any stale 'glbc_backend_mode' override (e.g. 'sheets' set on older builds).
+    if (typeof window !== 'undefined') {
+      try {
+        if (localStorage.getItem('glbc_backend_mode')) {
+          localStorage.removeItem('glbc_backend_mode');
+        }
+      } catch {}
+    }
+    return 'firestore';
+  }
+  return 'sheets';
 }
 
 export function setBackendMode(mode: 'firestore' | 'sheets'): void {
-  if (typeof window !== 'undefined') {
-    localStorage.setItem('glbc_backend_mode', mode);
+  if (typeof window === 'undefined') return;
+  if (db) {
+    localStorage.removeItem('glbc_backend_mode');
+    return;
   }
+  localStorage.setItem('glbc_backend_mode', mode);
 }
 
 export async function checkFirestoreHasMigratedData(): Promise<{
@@ -213,10 +232,69 @@ export function subscribeFirestoreRbac(
 // BOOKS & VERSES READS
 // =============================================================================
 
+export interface FirestoreSyncMeta {
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
+
+function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+async function getDocResilient(ref: DocumentReference<DocumentData>): Promise<DocumentSnapshot<DocumentData> | null> {
+  if (isBrowserOffline()) {
+    try {
+      return await getDocFromCache(ref);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return await getDoc(ref);
+  } catch {
+    try {
+      return await getDocFromCache(ref);
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function getDocsResilient(q: Query<DocumentData>): Promise<QuerySnapshot<DocumentData> | null> {
+  if (isBrowserOffline()) {
+    try {
+      return await getDocsFromCache(q);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return await getDocs(q);
+  } catch {
+    try {
+      return await getDocsFromCache(q);
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function commitBatchResilient(batch: WriteBatch): Promise<{ queuedOffline: boolean }> {
+  const commitPromise = batch.commit();
+  if (isBrowserOffline()) {
+    // Firestore persists the batch to local IndexedDB queue immediately;
+    // commitPromise resolves only after reconnection.
+    void commitPromise.catch((err) => console.warn('Deferred offline batch sync notice:', err));
+    return { queuedOffline: true };
+  }
+  await commitPromise;
+  return { queuedOffline: false };
+}
+
 export async function fetchFirestoreBooks(): Promise<string[]> {
   if (!db) return ['Romans'];
-  const snap = await getDocs(collection(db, 'books'));
-  if (snap.empty) return [];
+  const snap = await getDocsResilient(collection(db, 'books'));
+  if (!snap || snap.empty) return [];
   return snap.docs
     .map((d) => String(d.data().name || d.id))
     .filter(Boolean)
@@ -319,9 +397,10 @@ function hydrateVerseFromDoc(
 
 async function fetchVerseComments(bookId: string, verseDocId: string): Promise<CommentItem[]> {
   if (!db) return [];
-  const cSnap = await getDocs(
+  const cSnap = await getDocsResilient(
     query(collection(db, 'books', bookId, 'verses', verseDocId, 'comments'), orderBy('createdAt', 'asc'))
   );
+  if (!cSnap) return [];
   return cSnap.docs.map((cDoc) => {
     const cData = cDoc.data();
     const roleName = String(cData.authorRole || disciplineKeyToRoleName(cData.discipline || 'tech'));
@@ -349,12 +428,12 @@ export async function fetchFirestoreVerses(
   if (!db) return [];
   const bookId = bookIdFromName(book);
   const [bookSnap, snap] = await Promise.all([
-    getDoc(doc(db, 'books', bookId)),
-    getDocs(query(collection(db, 'books', bookId, 'verses'), where('chapter', '==', chapter)))
+    getDocResilient(doc(db, 'books', bookId)),
+    getDocsResilient(query(collection(db, 'books', bookId, 'verses'), where('chapter', '==', chapter)))
   ]);
-  const isBookInitialized = bookSnap.exists() || !snap.empty;
+  const isBookInitialized = Boolean(bookSnap?.exists()) || Boolean(snap && !snap.empty);
 
-  if (snap.empty) {
+  if (!snap || snap.empty) {
     return await mergeWithCanonicalChapter(book, chapter, [], isBookInitialized);
   }
 
@@ -372,12 +451,13 @@ export async function fetchFirestoreVerses(
  * Real-time Cloud Firestore listener for all verses & comments in an active (book, chapter).
  * Uses docChanges() to only re-fetch comments subcollections for changed verses, and merges
  * against the canonical KJV chapter scaffold so missing drafter verses never shift verse numbers.
+ * Offline-resilient: uses persistentLocalCache + canonical KJV fallback so uncached books never render blank.
  */
 export function subscribeFirestoreChapterVerses(
   book: string,
   chapter: number,
   getTeam: () => TeamMember[],
-  onUpdate: (verses: VerseItem[]) => void,
+  onUpdate: (verses: VerseItem[], meta?: FirestoreSyncMeta) => void,
   onError?: (err: Error) => void
 ): () => void {
   if (!db) return () => {};
@@ -392,22 +472,27 @@ export function subscribeFirestoreChapterVerses(
 
   const unsubscribe = onSnapshot(
     q,
+    { includeMetadataChanges: true },
     async (snap) => {
       const mySeq = ++seq;
+      const syncMeta: FirestoreSyncMeta = {
+        fromCache: snap.metadata.fromCache,
+        hasPendingWrites: snap.metadata.hasPendingWrites
+      };
       try {
         if (cachedBookInitialized === null) {
           if (!snap.empty) {
             cachedBookInitialized = true;
           } else {
-            const bSnap = await getDoc(doc(db!, 'books', bookId));
-            cachedBookInitialized = bSnap.exists();
+            const bSnap = await getDocResilient(doc(db!, 'books', bookId));
+            cachedBookInitialized = Boolean(bSnap?.exists());
           }
         }
         const isBookInitialized = cachedBookInitialized || !snap.empty;
 
         if (snap.empty) {
           const mergedEmpty = await mergeWithCanonicalChapter(book, chapter, [], isBookInitialized);
-          if (!isDisposed && mySeq === seq) onUpdate(mergedEmpty);
+          if (!isDisposed && mySeq === seq) onUpdate(mergedEmpty, syncMeta);
           return;
         }
 
@@ -451,13 +536,21 @@ export function subscribeFirestoreChapterVerses(
           );
 
         const merged = await mergeWithCanonicalChapter(book, chapter, hydrated, isBookInitialized);
-        if (!isDisposed && mySeq === seq) onUpdate(merged);
+        if (!isDisposed && mySeq === seq) onUpdate(merged, syncMeta);
       } catch (err) {
         console.warn('subscribeFirestoreChapterVerses snapshot processing error:', err);
+        try {
+          const fallback = await mergeWithCanonicalChapter(book, chapter, [], false);
+          if (!isDisposed && mySeq === seq) onUpdate(fallback, syncMeta);
+        } catch {}
       }
     },
-    (err) => {
+    async (err) => {
       console.warn('subscribeFirestoreChapterVerses listener error:', err.message);
+      try {
+        const fallback = await mergeWithCanonicalChapter(book, chapter, [], false);
+        if (!isDisposed) onUpdate(fallback, { fromCache: true, hasPendingWrites: false });
+      } catch {}
       if (onError) onError(err);
     }
   );
@@ -496,17 +589,21 @@ export async function fetchFirestoreAnalytics(book: string, team?: TeamMember[])
 
   if (!db) return emptyAnalytics;
   const bookId = bookIdFromName(book);
-  const bookSnap = await getDoc(doc(db, 'books', bookId));
-  if (!bookSnap.exists()) return emptyAnalytics;
+  const bookSnap = await getDocResilient(doc(db, 'books', bookId));
+  if (!bookSnap || !bookSnap.exists()) return emptyAnalytics;
 
-  const [versesSnap, resolvedTeam] = await Promise.all([
-    getDocs(collection(db, 'books', bookId, 'verses')),
+  const [versesSnap, teamSnap] = await Promise.all([
+    getDocsResilient(collection(db, 'books', bookId, 'verses')),
     team && team.length > 0
-      ? Promise.resolve(team)
-      : getDocs(collection(db, 'team')).then((snap) =>
-          snap.docs.map((d) => hydrateTeamMemberDoc(d.id, d.data()))
-        )
+      ? Promise.resolve(null)
+      : getDocsResilient(collection(db, 'team'))
   ]);
+
+  const resolvedTeam = team && team.length > 0
+    ? team
+    : (teamSnap ? teamSnap.docs.map((d) => hydrateTeamMemberDoc(d.id, d.data())) : []);
+
+  if (!versesSnap) return emptyAnalytics;
 
   const docsForAnalytics = versesSnap.docs.map((vDoc) => {
     const data = vDoc.data();
@@ -703,9 +800,9 @@ async function ensureVerseDoc(params: {
   const bookId = bookIdFromName(params.book);
   const vId = verseIdFromChapterVerse(params.chapter, params.verseNumber);
   const vRef = doc(db, 'books', bookId, 'verses', vId);
-  const snap = await getDoc(vRef);
+  const snap = await getDocResilient(vRef);
 
-  if (!snap.exists()) {
+  if (!snap || !snap.exists()) {
     const kjvFallback = params.oldReading || (await getKjvVerse(params.book, params.chapter, params.verseNumber)) || '';
     const initialDoc = {
       verseId: `${params.chapter}:${params.verseNumber}`,
@@ -749,7 +846,9 @@ async function ensureVerseDoc(params: {
       finalLocked: false,
       updatedAt: serverTimestamp()
     };
-    await setDoc(vRef, initialDoc);
+    const initBatch = writeBatch(db);
+    initBatch.set(vRef, initialDoc);
+    await commitBatchResilient(initBatch);
     return { ref: vRef, data: initialDoc };
   }
 
@@ -769,7 +868,7 @@ export async function submitFirestoreReview(payload: {
   userName: string;
   userEmail: string;
   team: TeamMember[];
-}): Promise<{ success: boolean; newStatus?: VerseItem['status']; error?: string }> {
+}): Promise<{ success: boolean; newStatus?: VerseItem['status']; queuedOffline?: boolean; error?: string }> {
   if (!db) return { success: false, error: 'Firestore not initialized' };
 
   try {
@@ -798,9 +897,12 @@ export async function submitFirestoreReview(payload: {
     const isApproval = payload.confirm === 'Y';
     const cleanComment = (payload.comment || '').trim();
 
+    const batch = writeBatch(db);
+
     // 1. Append structured comment doc for either deliberation text OR Confirm (Y) badge
     if (cleanComment || isApproval) {
-      await addDoc(collection(db, 'books', bookId, 'verses', vId, 'comments'), {
+      const commentRef = doc(collection(db, 'books', bookId, 'verses', vId, 'comments'));
+      batch.set(commentRef, {
         discipline: discKey,
         authorName: payload.userName,
         authorEmail: emailLower,
@@ -873,7 +975,7 @@ export async function submitFirestoreReview(payload: {
 
     const newStatus = deriveVerseStatus(updatedConfirms);
 
-    await updateDoc(vRef, {
+    batch.update(vRef, {
       reviewerApprovals: updatedReviewerApprovals,
       confirms: updatedConfirms,
       stageSnapshots: updatedStageSnapshots,
@@ -882,8 +984,10 @@ export async function submitFirestoreReview(payload: {
       updatedBy: emailLower
     });
 
+    const { queuedOffline } = await commitBatchResilient(batch);
+
     if (isApproval) {
-      await logAuditEvent(emailLower, 'REVIEW_APPROVE', {
+      void logAuditEvent(emailLower, 'REVIEW_APPROVE', {
         book: payload.book,
         verse: payload.verseRef,
         discipline: discKey,
@@ -891,7 +995,7 @@ export async function submitFirestoreReview(payload: {
       });
     }
 
-    return { success: true, newStatus };
+    return { success: true, newStatus, queuedOffline };
   } catch (err) {
     console.error('submitFirestoreReview error:', err);
     return { success: false, error: String(err) };
@@ -909,7 +1013,7 @@ export async function submitFirestoreFinal(payload: {
   confirm?: 'Y' | 'N';
   userName: string;
   userEmail: string;
-}): Promise<{ success: boolean; newStatus?: VerseItem['status']; locked?: boolean; error?: string }> {
+}): Promise<{ success: boolean; newStatus?: VerseItem['status']; locked?: boolean; queuedOffline?: boolean; error?: string }> {
   if (!db) return { success: false, error: 'Firestore not initialized' };
 
   try {
@@ -942,7 +1046,8 @@ export async function submitFirestoreFinal(payload: {
       };
     }
 
-    await updateDoc(vRef, {
+    const batch = writeBatch(db);
+    batch.update(vRef, {
       finalReading: payload.finalReading,
       'reviews.final': payload.finalReading,
       confirms: updatedConfirms,
@@ -955,7 +1060,8 @@ export async function submitFirestoreFinal(payload: {
     });
 
     if (isDone) {
-      await addDoc(collection(db, 'books', bookId, 'verses', vId, 'comments'), {
+      const commentRef = doc(collection(db, 'books', bookId, 'verses', vId, 'comments'));
+      batch.set(commentRef, {
         discipline: 'final',
         authorName: payload.userName,
         authorEmail: emailLower,
@@ -966,13 +1072,18 @@ export async function submitFirestoreFinal(payload: {
         createdAt: serverTimestamp(),
         deleted: false
       });
-      await logAuditEvent(emailLower, 'FINAL_SIGN_OFF', {
+    }
+
+    const { queuedOffline } = await commitBatchResilient(batch);
+
+    if (isDone) {
+      void logAuditEvent(emailLower, 'FINAL_SIGN_OFF', {
         book: payload.book,
         verse: payload.verseRef
       });
     }
 
-    return { success: true, newStatus, locked: isDone };
+    return { success: true, newStatus, locked: isDone, queuedOffline };
   } catch (err) {
     console.error('submitFirestoreFinal error:', err);
     return { success: false, error: String(err) };

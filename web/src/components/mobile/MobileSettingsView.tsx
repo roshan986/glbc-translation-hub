@@ -556,12 +556,12 @@ export const MobileSettingsView: React.FC<MobileSettingsViewProps> = ({
             onClick={() => setActiveSubTab('connection')}
           >
             <Zap size={12} />
-            <span>API</span>
+            <span>Sync</span>
             <span style={{
               width: '6px',
               height: '6px',
               borderRadius: '50%',
-              backgroundColor: isLiveConnected ? '#10b981' : '#f59e0b',
+              backgroundColor: (typeof navigator !== 'undefined' ? navigator.onLine : isLiveConnected) ? '#10b981' : '#f59e0b',
               display: 'inline-block'
             }} />
           </button>

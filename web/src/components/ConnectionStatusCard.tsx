@@ -1,5 +1,5 @@
-import React from 'react';
-import { RefreshCw } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { RefreshCw, WifiOff } from 'lucide-react';
 import { getBackendMode } from '../services/firestoreService';
 import { showToast } from '../utils/toast';
 
@@ -11,9 +11,8 @@ interface ConnectionStatusCardProps {
 }
 
 /**
- * Shared Connection & API status card for Desktop, Mobile, and Tablet Settings (SR-02).
- * Shows real-time Cloud Firestore connection status when Firestore mode is active,
- * and Google Sheets Headless Bridge status only when Sheets mode is selected.
+ * Shared Database & Sync status card for Desktop, Mobile, and Tablet Settings.
+ * Displays live Cloud Firestore connection vs offline local cache state.
  */
 export const ConnectionStatusCard: React.FC<ConnectionStatusCardProps> = ({
   isLiveConnected,
@@ -22,6 +21,21 @@ export const ConnectionStatusCard: React.FC<ConnectionStatusCardProps> = ({
   compact = false
 }) => {
   const isFirestoreMode = getBackendMode() === 'firestore';
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   if (isFirestoreMode) {
     return (
@@ -36,10 +50,10 @@ export const ConnectionStatusCard: React.FC<ConnectionStatusCardProps> = ({
           }}
         >
           <h3 style={{ margin: '0 0 0.4rem 0', fontSize: compact ? '0.9rem' : '1rem', fontWeight: 700, color: 'var(--theme-text, #0f172a)' }}>
-            Cloud Firestore Real-Time Connection
+            Cloud Firestore Synchronization
           </h3>
           <p style={{ margin: '0 0 0.875rem 0', fontSize: compact ? '0.75rem' : '0.8125rem', color: 'var(--theme-text-muted, #64748b)', lineHeight: 1.5 }}>
-            Your workspace is backed by Cloud Firestore. All verse drafts, 4-discipline reviews, committee consensus, team directory changes, and RBAC protections sync live across every device.
+            Your workspace is connected exclusively to Firebase Cloud Firestore. While online, all drafts, 4-discipline reviews, committee consensus, team directory changes, and permissions sync live across every device.
           </p>
 
           <div
@@ -51,32 +65,38 @@ export const ConnectionStatusCard: React.FC<ConnectionStatusCardProps> = ({
               gap: '0.75rem',
               padding: compact ? '0.7rem 0.85rem' : '0.85rem 1.25rem',
               borderRadius: '0.5rem',
-              backgroundColor: 'rgba(16, 185, 129, 0.12)',
-              border: '1px solid rgba(16, 185, 129, 0.3)',
+              backgroundColor: isOnline ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+              border: `1px solid ${isOnline ? 'rgba(16, 185, 129, 0.3)' : 'rgba(245, 158, 11, 0.35)'}`,
               marginBottom: 0
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
-              <span
-                style={{
-                  width: '10px',
-                  height: '10px',
-                  borderRadius: '50%',
-                  backgroundColor: '#22c55e',
-                  flexShrink: 0
-                }}
-              />
+              {isOnline ? (
+                <span
+                  style={{
+                    width: '10px',
+                    height: '10px',
+                    borderRadius: '50%',
+                    backgroundColor: '#22c55e',
+                    flexShrink: 0
+                  }}
+                />
+              ) : (
+                <WifiOff size={15} color="#f59e0b" style={{ flexShrink: 0 }} />
+              )}
               <div>
-                <b style={{ color: '#10b981', fontSize: compact ? '0.8125rem' : '0.875rem', display: 'block' }}>
-                  Connected to Live Cloud Firestore
+                <b style={{ color: isOnline ? '#10b981' : '#f59e0b', fontSize: compact ? '0.8125rem' : '0.875rem', display: 'block' }}>
+                  {isOnline ? 'Connected to Cloud Firestore (Live Sync)' : 'Offline Mode — Using Local Cache'}
                 </b>
                 <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--theme-text-muted)' }}>
-                  Real-time listeners active · Zero manual sync or refresh required.
+                  {isOnline
+                    ? 'Real-time listeners active · Automatic cross-device synchronization.'
+                    : 'No internet detected. Previously loaded data & KJV scripture are cached locally; edits queue and sync automatically when back online.'}
                 </p>
               </div>
             </div>
 
-            {onRefreshData && (
+            {onRefreshData && isOnline && (
               <button
                 type="button"
                 onClick={async () => {

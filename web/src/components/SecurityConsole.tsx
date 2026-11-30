@@ -250,7 +250,7 @@ export const SecurityConsole: React.FC<SecurityConsoleProps> = ({
       const ok = await updatePermissions(localMap);
       if (ok) {
         setSaveSuccess(true);
-        showToast('Permissions synced to Google Apps Script successfully!', 'success');
+        showToast('Permissions synced to Cloud Firestore successfully!', 'success');
       } else {
         showToast('Failed to sync permissions. Saved locally.', 'warning');
       }
@@ -696,7 +696,7 @@ export const SecurityConsole: React.FC<SecurityConsoleProps> = ({
               <div>
                 <b style={{ fontSize: '0.8125rem' }}>Unsaved Permission Modifications</b>
                 <div style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
-                  You have pending changes that have not yet been synced to Google Apps Script.
+                  You have pending changes that have not yet been synced to Cloud Firestore.
                 </div>
               </div>
             </div>
@@ -706,7 +706,7 @@ export const SecurityConsole: React.FC<SecurityConsoleProps> = ({
               <div>
                 <b style={{ fontSize: '0.8125rem' }}>All Permissions Synced</b>
                 <div style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
-                  Active matrix is synced with Google Apps Script Script Properties.
+                  Active matrix is synced with Cloud Firestore.
                 </div>
               </div>
             </div>

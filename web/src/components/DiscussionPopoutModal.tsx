@@ -492,7 +492,7 @@ export const DiscussionPopoutModal: React.FC<DiscussionPopoutModalProps> = ({
                 }}
               >
                 <span>Posting as <b>{currentUser.name}</b> ({activeRole})</span>
-                <span>Syncs instantly to Google Sheets</span>
+                <span>Syncs across all devices</span>
               </div>
             </div>
           ) : (

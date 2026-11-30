@@ -32,10 +32,20 @@ export class ErrorBoundary extends Component<Props, State> {
     window.location.reload();
   };
 
-  private handleClearCacheAndReload = () => {
+  private handleClearCacheAndReload = async () => {
     try {
       sessionStorage.clear();
       localStorage.removeItem('glbc_bundle_Romans_1');
+      localStorage.removeItem('glbc_backend_mode');
+      localStorage.removeItem('glbc_cached_team');
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        const cacheNames = await window.caches.keys();
+        await Promise.all(cacheNames.map((name) => window.caches.delete(name)));
+      }
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
     } catch {}
     window.location.reload();
   };

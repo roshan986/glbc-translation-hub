@@ -580,12 +580,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           }}
         >
           <Zap size={16} />
-          <span>Connection &amp; API</span>
+          <span>Sync &amp; Status</span>
           <span style={{
             width: '8px',
             height: '8px',
             borderRadius: '50%',
-            backgroundColor: isLiveConnected ? '#10b981' : '#f59e0b'
+            backgroundColor: (typeof navigator !== 'undefined' ? navigator.onLine : isLiveConnected) ? '#10b981' : '#f59e0b'
           }} />
         </button>
 
@@ -1687,7 +1687,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )}
 
       {/* -------------------------------------------------------------------- */}
-      {/* 4. TAB CONTENT: CONNECTION & API STATUS                              */}
+      {/* 4. TAB CONTENT: DATABASE & SYNC STATUS                               */}
       {/* -------------------------------------------------------------------- */}
       {activeSubTab === 'connection' && (
         <ConnectionStatusCard
@@ -1698,7 +1698,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )}
 
       {/* -------------------------------------------------------------------- */}
-      {/* 5. TAB CONTENT: FIRESTORE MIGRATION & FREE JSON BACKUP               */}
+      {/* 5. TAB CONTENT: DATABASE & JSON BACKUP                               */}
       {/* -------------------------------------------------------------------- */}
       {activeSubTab === 'migration' && (
         <MigrationBackupPanel onMigrationComplete={onRefreshData} />

@@ -45,8 +45,6 @@ import {
 } from './services/api';
 import {
   getBackendMode,
-  setBackendMode,
-  checkFirestoreHasMigratedData,
   fetchFirestoreBooks,
   subscribeFirestoreBooks,
   fetchFirestoreVerses,
@@ -61,14 +59,15 @@ import {
   saveFirestoreMember,
   softDeleteFirestoreComment,
   roleToDisciplineKey,
-  deriveVerseStatus
+  deriveVerseStatus,
+  type FirestoreSyncMeta
 } from './services/firestoreService';
 import { roleToReviewKey } from './utils/commentSync';
 import { computeVerseApprovals, formatApprovalSignature, isMemberScopedToVerse, sanitizeEmailKey } from './utils/approvalEngine';
 import { getVerseKey, hasDrafterProposal, isVerseMissingDraft } from './utils/verseKey';
 import { showToast } from './utils/toast';
 import { getBookTotalVerses } from './services/kjvService';
-import { Eye, BarChart3, Sliders } from 'lucide-react';
+import { Eye, BarChart3, Sliders, WifiOff, RefreshCw } from 'lucide-react';
 
 interface AppContentProps {
   onTeamSync?: (team: TeamMember[]) => void;
@@ -91,7 +90,6 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     error: authError,
     unregisteredEmail,
     clearError,
-    bypassForDemo,
     availableRoles,
     setActiveRole,
     hasAdminAccess,
@@ -163,7 +161,15 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
   const [showConnectionModal, setShowConnectionModal] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(!initialBundle);
   const [backendMode, setLocalBackendMode] = useState<'firestore' | 'sheets'>(() => getBackendMode());
-  const [isLiveConnected, setIsLiveConnected] = useState<boolean>(isLiveApiConfigured());
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [syncMeta, setSyncMeta] = useState<FirestoreSyncMeta>({ fromCache: false, hasPendingWrites: false });
+  const [isLiveConnected, setIsLiveConnected] = useState<boolean>(() =>
+    getBackendMode() === 'firestore'
+      ? (typeof navigator !== 'undefined' ? navigator.onLine : true)
+      : isLiveApiConfigured()
+  );
   const [pendingTargetVerse, setPendingTargetVerse] = useState<string | null>(initialVerseTarget);
   const isMobile = useMediaQuery('(max-width: 640px)');
   const isTablet = useMediaQuery('(min-width: 641px) and (max-width: 1024px)');
@@ -220,17 +226,13 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
 
   const reloadData = async () => {
     if (!initialBundle) setLoading(true);
-    setIsLiveConnected(isLiveApiConfigured());
-
-    let activeMode = getBackendMode();
-    if (typeof window !== 'undefined' && !localStorage.getItem('glbc_backend_mode') && activeMode === 'firestore') {
-      const fsCheck = await checkFirestoreHasMigratedData();
-      if (!fsCheck.hasBooks && !fsCheck.hasTeam && isLiveApiConfigured()) {
-        setBackendMode('sheets');
-        activeMode = 'sheets';
-      }
-    }
+    const activeMode = getBackendMode();
     setLocalBackendMode(activeMode);
+    setIsLiveConnected(
+      activeMode === 'firestore'
+        ? (typeof navigator !== 'undefined' ? navigator.onLine : true)
+        : isLiveApiConfigured()
+    );
 
     if (activeMode === 'firestore') {
       const [fsBooks, fsAnalytics] = await Promise.all([
@@ -294,6 +296,28 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     }
   }, [activeTab, canView, hasAdminAccess]);
 
+  // Track live browser online/offline transitions and re-sync automatically on reconnect
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      setIsOnline(true);
+      setIsLiveConnected(true);
+      showToast('success', 'Back online! Syncing workspace with Cloud Firestore.');
+      void reloadData();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setIsLiveConnected(false);
+      showToast('info', 'Offline mode: viewing cached data & KJV scripture. Any saved edits will sync when back online.');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [currentBook]);
+
   // Initial load
   useEffect(() => {
     reloadData();
@@ -335,8 +359,9 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       currentBook,
       currentChapter,
       () => teamRef.current,
-      (liveVerses) => {
+      (liveVerses, meta) => {
         setVerses(liveVerses);
+        if (meta) setSyncMeta(meta);
         setLoading(false);
         fetchFirestoreAnalytics(currentBook, teamRef.current).then(setAnalytics).catch(() => {});
 
@@ -605,7 +630,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     );
 
     if (getBackendMode() === 'firestore' && targetVerse) {
-      await submitFirestoreReview({
+      const res = await submitFirestoreReview({
         book: currentBook,
         chapter: targetVerse.chapter,
         verseNumber: targetVerse.verseNumber,
@@ -619,6 +644,11 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         userEmail: currentUser.email || '',
         team
       });
+      if (res.queuedOffline) {
+        showToast('info', 'Offline mode: Approval saved locally and queued to sync when back online.');
+      } else if (!res.success && res.error) {
+        showToast('error', res.error);
+      }
       fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
     } else {
       await submitReview({
@@ -692,7 +722,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     );
 
     if (getBackendMode() === 'firestore' && targetVerse) {
-      await submitFirestoreReview({
+      const res = await submitFirestoreReview({
         book: currentBook,
         chapter: targetVerse.chapter,
         verseNumber: targetVerse.verseNumber,
@@ -706,6 +736,11 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         userEmail: currentUser.email || '',
         team
       });
+      if (res.queuedOffline) {
+        showToast('info', 'Offline mode: Comment saved locally and queued to sync when back online.');
+      } else if (!res.success && res.error) {
+        showToast('error', res.error);
+      }
     } else {
       await submitReview({
         book: currentBook,
@@ -797,7 +832,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     );
 
     if (getBackendMode() === 'firestore' && targetVerse) {
-      await submitFirestoreReview({
+      const res = await submitFirestoreReview({
         book: currentBook,
         chapter: targetVerse.chapter,
         verseNumber: targetVerse.verseNumber,
@@ -811,6 +846,11 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         userEmail: currentUser.email || '',
         team
       });
+      if (res.queuedOffline) {
+        showToast('info', 'Offline mode: Consensus saved locally and queued to sync when back online.');
+      } else if (!res.success && res.error) {
+        showToast('error', res.error);
+      }
       fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
     } else {
       await submitReview({
@@ -886,7 +926,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     );
 
     if (getBackendMode() === 'firestore' && targetVerse) {
-      await submitFirestoreReview({
+      const res = await submitFirestoreReview({
         book: currentBook,
         chapter: targetVerse.chapter,
         verseNumber: targetVerse.verseNumber,
@@ -900,6 +940,9 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         userEmail: currentUser.email || '',
         team
       });
+      if (res.queuedOffline) {
+        showToast('info', 'Offline mode: Note saved locally and queued to sync when back online.');
+      }
     } else {
       await submitReview({
         book: currentBook,
@@ -951,7 +994,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
     );
 
     if (getBackendMode() === 'firestore' && targetVerse && currentUser) {
-      await submitFirestoreFinal({
+      const res = await submitFirestoreFinal({
         book: currentBook,
         chapter: targetVerse.chapter,
         verseNumber: targetVerse.verseNumber,
@@ -963,6 +1006,11 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         userName: currentUser.name,
         userEmail: currentUser.email || ''
       });
+      if (res.queuedOffline) {
+        showToast('info', 'Offline mode: Final reading saved locally and queued to sync when back online.');
+      } else if (!res.success && res.error) {
+        showToast('error', res.error);
+      }
       fetchFirestoreAnalytics(currentBook).then(setAnalytics).catch(() => {});
     } else {
       await submitFinal({
@@ -1172,7 +1220,6 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         error={authError}
         unregisteredEmail={unregisteredEmail}
         onClearError={clearError}
-        onBypassForDemo={bypassForDemo}
       />
     );
   }
@@ -1211,6 +1258,8 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         onOpenHelp={() => setShowHelp(true)}
         onOpenAssistant={() => setShowAssistant(true)}
         isLiveConnected={isLiveConnected}
+        isOnline={isOnline}
+        hasPendingWrites={syncMeta.hasPendingWrites}
         onOpenTeamModal={canView('settings') ? () => handleNavigateToSettings('team') : undefined}
         onOpenSettings={canView('settings') ? handleNavigateToSettings : undefined}
         totalVerses={activeBookTotalVerses}
@@ -1251,6 +1300,37 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         {/* Main Content Area in Full-Width Viewport Aligned to Browser Edge */}
         <div className="main-viewport">
           <main className={`main-content ${activeTab === 'security' ? 'main-content--wide' : ''}`}>
+          {/* Offline / Queued-Sync Banner */}
+          {(!isOnline || syncMeta.hasPendingWrites) && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.6rem',
+                padding: '0.55rem 0.9rem',
+                marginBottom: '0.75rem',
+                borderRadius: '0.5rem',
+                backgroundColor: !isOnline ? 'rgba(245, 158, 11, 0.12)' : 'rgba(59, 130, 246, 0.12)',
+                border: `1px solid ${!isOnline ? 'rgba(245, 158, 11, 0.35)' : 'rgba(59, 130, 246, 0.35)'}`,
+                color: !isOnline ? '#fbbf24' : '#60a5fa',
+                fontSize: '0.78rem',
+                fontWeight: 500,
+                lineHeight: 1.4
+              }}
+            >
+              {!isOnline ? (
+                <WifiOff size={15} style={{ flexShrink: 0 }} />
+              ) : (
+                <RefreshCw size={15} className="animate-spin" style={{ flexShrink: 0 }} />
+              )}
+              <span>
+                {!isOnline
+                  ? 'Offline Mode — Viewing cached data & canonical KJV scripture. Any comments or approvals you submit are saved locally and will automatically sync when internet returns.'
+                  : 'Back online — syncing queued offline edits with Cloud Firestore…'}
+              </span>
+            </div>
+          )}
+
           {/* Mobile / Tablet responsive tabs (RBAC-Gated) */}
           <div className="mobile-tabs">
             {canView('focus') && (

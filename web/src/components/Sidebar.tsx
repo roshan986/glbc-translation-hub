@@ -344,7 +344,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 className={`nav-item ${activeTab === 'settings' ? 'selected' : ''}`}
                 onClick={() => onTabChange('settings')}
-                title="Consolidated team directory, Google Sheets controls, drafter intake, and reports"
+                title="Consolidated team directory, book setup, drafter intake, and backups"
               >
                 <Sliders size={18} />
                 {!isCollapsed && <span>Settings</span>}

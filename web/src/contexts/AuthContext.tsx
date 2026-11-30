@@ -48,7 +48,6 @@ interface AuthContextValue {
   dismissPinModal: () => void;
   setActiveRole: (role: string) => void;
   clearError: () => void;
-  bypassForDemo: () => void;
 }
 
 // Persist single AuthContext identity across Vite HMR reloads so child consumers never lose provider binding
@@ -97,51 +96,42 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
   const [unregisteredEmail, setUnregisteredEmail] = useState<string | null>(null);
 
   const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(() => {
-    return sessionStorage.getItem('glbc_super_admin') === 'true';
+    try {
+      return sessionStorage.getItem('glbc_super_admin') === 'true' || Boolean(localStorage.getItem('glbc_super_admin_email'));
+    } catch {
+      return false;
+    }
   });
   const [previewRoleMode, setPreviewRoleMode] = useState<boolean>(false);
   const [showPinModal, setShowPinModal] = useState<boolean>(false);
   const [activeRoleOverride, setActiveRoleOverride] = useState<string | null>(null);
-  const [firestoreTeam, setFirestoreTeam] = useState<TeamMember[] | null>(null);
-  const [rbacAdminEmails, setRbacAdminEmails] = useState<string[]>(ADMIN_EMAILS);
-
-  // ===========================================================================
-  // LAYMAN EXPLANATION FOR DEMO USER RESTRICTION:
-  // If Firebase is configured with real church credentials, we strictly DISALLOW
-  // any cached demo user from previous testing. This forces the user to sign in
-  // with their verified Google account. Demo mode is only used if Firebase is
-  // completely unconfigured in .env.
-  // ===========================================================================
-  const [demoUser, setDemoUser] = useState<AuthUser | null>(() => {
-    if (typeof window !== 'undefined') {
-      // If Firebase is active, purge any leftover demo session
-      if (isFirebaseConfigured) {
-        localStorage.removeItem('glbc_demo_user');
-        return null;
-      }
-      const saved = localStorage.getItem('glbc_demo_user');
-      return saved ? JSON.parse(saved) : null;
+  const [firestoreTeam, setFirestoreTeam] = useState<TeamMember[] | null>(() => {
+    // Offline-only fallback: hydrate last live team roster from localStorage so
+    // returning members aren't locked out while offline; live onSnapshot replaces it when online.
+    if (typeof window !== 'undefined' && typeof navigator !== 'undefined' && !navigator.onLine) {
+      try {
+        const cached = localStorage.getItem('glbc_cached_team');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        }
+      } catch {}
     }
     return null;
   });
+  const [isTeamResolved, setIsTeamResolved] = useState<boolean>(false);
+  const [rbacAdminEmails, setRbacAdminEmails] = useState<string[]>(ADMIN_EMAILS);
 
-  // ===========================================================================
-  // LAYMAN EXPLANATION FOR AUTO-PURGE OF LEGACY APP SESSIONS:
-  // Before authentication was built, anyone who opened the app had legacy
-  // profiles saved. This automated hook runs once when the app mounts. If the
-  // phone has an older version stamp, it wipes out legacy tokens and forces
-  // the user to authenticate through Google.
-  // ===========================================================================
+  // Purge any leftover legacy/demo session keys on startup
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
+      localStorage.removeItem('glbc_demo_user');
       const storedVersion = localStorage.getItem('glbc_auth_release_version');
       if (storedVersion !== CURRENT_AUTH_RELEASE_VERSION) {
-        // Purge all legacy user selection data from before auth was introduced
         localStorage.removeItem('glbc_active_member');
         localStorage.removeItem('glbc_legacy_user');
         localStorage.removeItem('glbc_demo_user');
-        sessionStorage.removeItem('glbc_super_admin');
         localStorage.setItem('glbc_auth_release_version', CURRENT_AUTH_RELEASE_VERSION);
       }
     } catch (e) {
@@ -176,16 +166,50 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
   useEffect(() => {
     if (!db || !firebaseUser) {
       setFirestoreTeam(null);
+      setIsTeamResolved(false);
       return;
     }
 
-    const unsubTeam = subscribeFirestoreTeam((members) => {
-      if (members.length > 0) {
-        setFirestoreTeam(members);
-      } else {
-        setFirestoreTeam(null);
+    // If offline at startup, hydrate cached team roster immediately while waiting for reconnection
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      try {
+        const cached = localStorage.getItem('glbc_cached_team');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setFirestoreTeam(parsed);
+            setIsTeamResolved(true);
+          }
+        }
+      } catch {}
+    }
+
+    const unsubTeam = subscribeFirestoreTeam(
+      (members) => {
+        setIsTeamResolved(true);
+        if (members.length > 0) {
+          setFirestoreTeam(members);
+          try {
+            localStorage.setItem('glbc_cached_team', JSON.stringify(members));
+          } catch {}
+        } else {
+          setFirestoreTeam(null);
+        }
+      },
+      () => {
+        // Offline / uncached snapshot error: keep cached team if available
+        try {
+          const cached = localStorage.getItem('glbc_cached_team');
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setFirestoreTeam(parsed);
+              setIsTeamResolved(true);
+            }
+          }
+        } catch {}
       }
-    });
+    );
 
     const unsubRbac = subscribeFirestoreRbac(({ permissions, adminEmails }) => {
       if (permissions && Object.keys(permissions).length > 0) {
@@ -229,23 +253,52 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
           setIdToken(token);
           setApiAuthToken(token);
         } catch (err) {
-          console.warn('Could not fetch ID token:', err);
+          console.warn('Could not fetch ID token (possibly offline):', err);
         }
+        const emailLower = (user.email || '').toLowerCase().trim();
+        try {
+          const savedAdminEmail = localStorage.getItem('glbc_super_admin_email');
+          if (savedAdminEmail && savedAdminEmail !== emailLower) {
+            localStorage.removeItem('glbc_super_admin_email');
+            sessionStorage.removeItem('glbc_super_admin');
+            setIsSuperAdmin(false);
+          } else if (savedAdminEmail === emailLower) {
+            sessionStorage.setItem('glbc_super_admin', 'true');
+            setIsSuperAdmin(true);
+          }
+        } catch {}
         setFirebaseUser(user);
-        setDemoUser(null);
-        localStorage.removeItem('glbc_demo_user');
       } else {
         setFirebaseUser(null);
         setIdToken(null);
         setApiAuthToken(null);
         setIsSuperAdmin(false);
         sessionStorage.removeItem('glbc_super_admin');
+        try {
+          localStorage.removeItem('glbc_super_admin_email');
+        } catch {}
         setShowPinModal(false);
       }
       setIsLoading(false);
     });
 
-    return () => unsubscribe();
+    const handleOnlineReconnect = async () => {
+      if (auth?.currentUser) {
+        try {
+          const refreshed = await auth.currentUser.getIdToken(true);
+          setIdToken(refreshed);
+          setApiAuthToken(refreshed);
+        } catch (err) {
+          console.warn('Token refresh on reconnect notice:', err);
+        }
+      }
+    };
+    window.addEventListener('online', handleOnlineReconnect);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('online', handleOnlineReconnect);
+    };
   }, []);
 
   // Check email registration & admin status when user or effectiveTeam list changes
@@ -258,32 +311,45 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     // Check if user is in designated admin emails
     const isAdminEmail = ADMIN_EMAILS.includes(email) || rbacAdminEmails.includes(email);
 
-    // Find match in effective team config (real-time Firestore or Sheets fallback)
+    // Find match in effective team config
     const matched = effectiveTeam.find(
       (m) => m.email && m.email.toLowerCase().trim() === email && m.active
     );
 
     if (!matched && !isAdminEmail) {
-      // Access Denied: not registered in Config and not designated admin
+      // Do not falsely lock out a returning user offline before team data resolves
+      if (!isTeamResolved && typeof navigator !== 'undefined' && !navigator.onLine) {
+        setError('You are offline and your team profile has not been cached on this device yet. Please connect to the internet once to sync.');
+        return;
+      }
+      if (!isTeamResolved && effectiveTeam.length === 0) {
+        return;
+      }
       setUnregisteredEmail(email);
       return;
     }
 
     setUnregisteredEmail(null);
 
-    // If admin email, check if PIN challenge needed
+    // If admin email, restore saved super admin elevation or prompt PIN once per session
     if (isAdminEmail && !isSuperAdmin) {
-      const alreadyVerified = sessionStorage.getItem('glbc_super_admin') === 'true';
-      if (!alreadyVerified) {
+      const savedAdminEmail = (() => {
+        try {
+          return localStorage.getItem('glbc_super_admin_email');
+        } catch {
+          return null;
+        }
+      })();
+      if (savedAdminEmail === email || sessionStorage.getItem('glbc_super_admin') === 'true') {
+        setIsSuperAdmin(true);
+      } else {
         setShowPinModal(true);
       }
     }
-  }, [firebaseUser, effectiveTeam, isSuperAdmin, rbacAdminEmails]);
+  }, [firebaseUser, effectiveTeam, isTeamResolved, isSuperAdmin, rbacAdminEmails]);
 
   // Construct AuthUser (P10 fix: Admin uses real Config roles unless Preview Any Role is explicitly toggled)
   const authUser = useMemo<AuthUser | null>(() => {
-    if (demoUser) return demoUser;
-
     if (!firebaseUser) return null;
 
     const email = (firebaseUser.email || '').toLowerCase().trim();
@@ -321,7 +387,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       realRoles,
       isPreviewMode: isSuperAdmin && previewRoleMode
     };
-  }, [firebaseUser, effectiveTeam, isSuperAdmin, previewRoleMode, idToken, activeRoleOverride, demoUser, rbacAdminEmails]);
+  }, [firebaseUser, effectiveTeam, isSuperAdmin, previewRoleMode, idToken, activeRoleOverride, rbacAdminEmails]);
 
   // Derive TeamMember for compatibility with existing components
   const currentUser = useMemo<TeamMember | null>(() => {
@@ -350,6 +416,10 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
 
   const signInWithGoogle = useCallback(async () => {
     clearError();
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setError('No internet connection detected. Please connect to the internet to sign in with Google.');
+      return;
+    }
     if (!isFirebaseConfigured || !auth || !googleProvider) {
       setError('Firebase authentication is not configured yet. Please check your .env credentials.');
       return;
@@ -360,7 +430,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       await signInWithPopup(auth, googleProvider);
     } catch (err: any) {
       console.error('Firebase signInWithPopup error:', err);
-      if (err.code !== 'auth/popup-closed-by-user') {
+      if (err.code === 'auth/network-request-failed' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setError('No internet connection detected. Please connect to the internet to sign in with Google.');
+      } else if (err.code !== 'auth/popup-closed-by-user') {
         setError(err.message || 'Failed to sign in with Google. Please try again.');
       }
     } finally {
@@ -373,8 +445,10 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     setIsSuperAdmin(false);
     setPreviewRoleMode(false);
     sessionStorage.removeItem('glbc_super_admin');
-    localStorage.removeItem('glbc_demo_user');
-    setDemoUser(null);
+    try {
+      localStorage.removeItem('glbc_super_admin_email');
+      localStorage.removeItem('glbc_demo_user');
+    } catch {}
     setActiveRoleOverride(null);
     setShowPinModal(false);
     setApiAuthToken(null);
@@ -401,11 +475,17 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     if (pin.trim() === ADMIN_PIN) {
       setIsSuperAdmin(true);
       sessionStorage.setItem('glbc_super_admin', 'true');
+      const email = (firebaseUser?.email || '').toLowerCase().trim();
+      if (email) {
+        try {
+          localStorage.setItem('glbc_super_admin_email', email);
+        } catch {}
+      }
       setShowPinModal(false);
       return true;
     }
     return false;
-  }, []);
+  }, [firebaseUser?.email]);
 
   const dismissPinModal = useCallback(() => {
     setShowPinModal(false);
@@ -484,22 +564,6 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
     [authUser?.email, firestoreTeam, rbacAdminEmails]
   );
 
-  const bypassForDemo = useCallback(() => {
-    const demo: AuthUser = {
-      uid: 'demo-admin-uid',
-      email: 'coordinator@glbc.org',
-      displayName: 'GLBC Coordinator (Demo)',
-      photoURL: null,
-      isSuperAdmin: true,
-      matchedMember: team[0] || null,
-      activeRole: 'Theological Reviewer',
-      availableRoles: ALL_ROLES
-    };
-    setDemoUser(demo);
-    localStorage.setItem('glbc_demo_user', JSON.stringify(demo));
-    setIsSuperAdmin(true);
-  }, [team]);
-
   const value = useMemo(
     () => ({
       firebaseUser,
@@ -526,8 +590,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       verifyAdminPin,
       dismissPinModal,
       setActiveRole,
-      clearError,
-      bypassForDemo
+      clearError
     }),
     [
       firebaseUser,
@@ -552,8 +615,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children, team }) =>
       verifyAdminPin,
       dismissPinModal,
       setActiveRole,
-      clearError,
-      bypassForDemo
+      clearError
     ]
   );
 

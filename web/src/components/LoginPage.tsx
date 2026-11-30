@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, AlertCircle, LogIn, ShieldAlert, RefreshCw } from 'lucide-react';
+import { BookOpen, AlertCircle, ShieldAlert, RefreshCw } from 'lucide-react';
 import { isFirebaseConfigured } from '../services/firebase';
 
 interface LoginPageProps {
@@ -8,7 +8,6 @@ interface LoginPageProps {
   error: string | null;
   unregisteredEmail: string | null;
   onClearError: () => void;
-  onBypassForDemo?: () => void;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({
@@ -16,8 +15,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   isLoading,
   error,
   unregisteredEmail,
-  onClearError,
-  onBypassForDemo
+  onClearError
 }) => {
   return (
     <div
@@ -219,37 +217,22 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           </button>
         </div>
 
-        {/* Demo / Unconfigured Mode Notice */}
-        {!isFirebaseConfigured && onBypassForDemo && (
+        {/* Firebase Configuration Notice (no demo bypass) */}
+        {!isFirebaseConfigured && (
           <div
             style={{
-              backgroundColor: 'rgba(30, 41, 59, 0.6)',
-              border: '1px dashed #334155',
+              backgroundColor: 'rgba(239, 68, 68, 0.1)',
+              border: '1px dashed rgba(239, 68, 68, 0.35)',
               borderRadius: '0.625rem',
               padding: '0.875rem',
               marginBottom: '1rem',
               fontSize: '0.75rem',
-              color: '#94a3b8'
+              color: '#fca5a5'
             }}
           >
-            <p style={{ margin: '0 0 0.5rem 0' }}>
-              Firebase credentials not yet provided in <code style={{ color: '#60a5fa' }}>.env</code>.
+            <p style={{ margin: 0 }}>
+              Firebase credentials are not configured for this environment. Please contact the project coordinator.
             </p>
-            <button
-              onClick={onBypassForDemo}
-              style={{
-                background: 'none',
-                border: '1px solid #475569',
-                borderRadius: '0.375rem',
-                color: '#cbd5e1',
-                padding: '0.375rem 0.75rem',
-                fontSize: '0.75rem',
-                cursor: 'pointer',
-                fontWeight: 500
-              }}
-            >
-              Continue with Sample / Demo Mode
-            </button>
           </div>
         )}
 

@@ -607,12 +607,12 @@ export const TabletSettingsView: React.FC<TabletSettingsViewProps> = ({
           }}
         >
           <Zap size={15} />
-          <span>API Connection</span>
+          <span>Sync &amp; Status</span>
           <span style={{
             width: '7px',
             height: '7px',
             borderRadius: '50%',
-            backgroundColor: isLiveConnected ? '#10b981' : '#f59e0b'
+            backgroundColor: (typeof navigator !== 'undefined' ? navigator.onLine : isLiveConnected) ? '#10b981' : '#f59e0b'
           }} />
         </button>
 

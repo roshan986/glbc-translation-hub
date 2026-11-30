@@ -13,7 +13,6 @@ import {
 import type { VerseItem, TeamMember, VerseApprovals } from '../types';
 import { computeVerseApprovals } from '../utils/approvalEngine';
 import { parseDrafterComments } from '../utils/drafterParser';
-import { SAMPLE_TEAM } from '../data/sampleData';
 import { getVerseKjvStrongsWords } from '../services/kjvStrongsService';
 import type { KjvPhraseWord } from '../services/kjvStrongsService';
 import { isVerseMissingDraft } from '../utils/verseKey';
@@ -123,10 +122,10 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
     };
   }, [isOpen, currentBook, verse.chapter, verse.verseNumber]);
 
-  // Ensure valid team fallback
+  // Use live team directory without falling back to hardcoded sample team data
   const activeTeam = useMemo(() => {
     if (team && Array.isArray(team) && team.length > 0) return team;
-    return SAMPLE_TEAM;
+    return [];
   }, [team]);
 
   // Compute live multi-member approvals
@@ -900,8 +899,12 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
                     </div>
                   ))
                 ) : (
-                  <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--theme-text-muted, #94a3b8)', fontSize: '0.875rem' }}>
-                    {lexiconSearch ? `No Greek words match "${lexiconSearch}".` : 'No Greek words loaded.'}
+                  <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--theme-text-muted, #94a3b8)', fontSize: '0.875rem', lineHeight: 1.5 }}>
+                    {lexiconSearch
+                      ? `No Greek words match "${lexiconSearch}".`
+                      : (typeof navigator !== 'undefined' && !navigator.onLine)
+                      ? `Offline mode: KJV Strong's Greek data for ${currentBook} hasn't been cached yet. Open ${currentBook} in Smart Assistant once while online to cache it for offline study.`
+                      : 'No Greek words loaded for this verse.'}
                   </div>
                 )}
               </div>

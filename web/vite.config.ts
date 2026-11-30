@@ -50,7 +50,7 @@ export default defineConfig({
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,json}'],
-        globIgnores: ['**/kjv-strongs/**'],
+        globIgnores: ['**/kjv-strongs/!(ROM).json'],
         runtimeCaching: [
           {
             urlPattern: /\/kjv-strongs\/.*\.json$/i,

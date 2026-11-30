@@ -7,13 +7,12 @@ import type {
   TeamPermissionsMap,
   PermissionsApiResponse
 } from '../types';
-import { SAMPLE_VERSES, SAMPLE_TEAM, SAMPLE_ANALYTICS } from '../data/sampleData';
 import { parseAllReviewsToComments } from '../utils/commentSync';
 import { computeVerseApprovals } from '../utils/approvalEngine';
 import { getKjvChapterVerses, getBookTotalVerses, getCanonicalReferenceVerses, mergeWithCanonicalChapter } from './kjvService';
 export { getCanonicalReferenceVerses };
 
-let cachedTeam: TeamMember[] = SAMPLE_TEAM;
+let cachedTeam: TeamMember[] = [];
 let cachedActiveBooks: string[] = ['Romans'];
 
 // In-memory Verse Cache: key = `${book.toLowerCase()}:${chapter}`
@@ -200,7 +199,6 @@ export function unifyTeamMembers(rawMembers: TeamMember[]): TeamMember[] {
 export async function fetchConfig(): Promise<TeamMember[]> {
   const url = getAppsScriptUrl();
   if (!isLiveApiConfigured()) {
-    cachedTeam = unifyTeamMembers(SAMPLE_TEAM);
     return cachedTeam;
   }
   try {
@@ -213,7 +211,6 @@ export async function fetchConfig(): Promise<TeamMember[]> {
   } catch (err) {
     console.warn('Failed to fetch config from Apps Script:', err);
   }
-  cachedTeam = unifyTeamMembers(SAMPLE_TEAM);
   return cachedTeam;
 }
 
@@ -263,14 +260,8 @@ export async function fetchVerses(book = 'Romans', chapter?: number): Promise<Ve
     } catch (e) {}
   }
 
-  // 3. Demo / Local mode fallback
+  // 3. Local canonical KJV reference fallback (zero demo/sample data)
   if (!isLiveApiConfigured()) {
-    if (book.toLowerCase() === 'romans') {
-      const raw = SAMPLE_VERSES.filter((v) => v.chapter === chNum);
-      const normalized = raw.map(normalizeVerse);
-      verseMemoryCache.set(memKey, normalized);
-      return normalized;
-    }
     const refVerses = await getCanonicalReferenceVerses(book, chNum);
     verseMemoryCache.set(memKey, refVerses);
     return refVerses;
@@ -308,12 +299,7 @@ export async function fetchVerses(book = 'Romans', chapter?: number): Promise<Ve
     console.warn('Failed to fetch verses from Apps Script:', err);
   }
 
-  // Fallback: If Romans, use sample data; otherwise load authentic canonical KJV verses for this book/chapter
-  if (book.toLowerCase() === 'romans') {
-    const fallback = SAMPLE_VERSES.filter((v) => v.chapter === chNum).map(normalizeVerse);
-    verseMemoryCache.set(memKey, fallback);
-    return fallback;
-  }
+  // Fallback: load authentic canonical KJV verses for this book/chapter (no hardcoded sample data)
   const fallbackRef = await getCanonicalReferenceVerses(book, chNum);
   verseMemoryCache.set(memKey, fallbackRef);
   return fallbackRef;
@@ -438,14 +424,6 @@ export async function fetchAnalytics(book = 'Romans'): Promise<BookAnalytics> {
   const total = getBookTotalVerses(book);
 
   if (!isLiveApiConfigured()) {
-    if (book.toLowerCase().includes('romans')) {
-      return {
-        ...SAMPLE_ANALYTICS,
-        book,
-        total,
-        isUninitialized: false
-      };
-    }
     return {
       book,
       isUninitialized: true,
@@ -647,19 +625,12 @@ export async function fetchInitialBundle(book = 'Romans', chapter = 1): Promise<
   const cacheKey = `glbc_bundle_${book}_${chapter}`;
 
   if (!isLiveApiConfigured()) {
-    let verses: VerseItem[];
-    if (book.toLowerCase() === 'romans') {
-      const raw = SAMPLE_VERSES.filter((v) => v.chapter === chapter);
-      verses = raw.map(normalizeVerse);
-    } else {
-      verses = await getCanonicalReferenceVerses(book, chapter);
-    }
-    const team = unifyTeamMembers(SAMPLE_TEAM);
+    const verses = await getCanonicalReferenceVerses(book, chapter);
     return {
       books: ['Romans'],
-      team,
+      team: cachedTeam,
       verses,
-      analytics: SAMPLE_ANALYTICS
+      analytics: null
     };
   }
 

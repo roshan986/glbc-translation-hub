@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, HelpCircle, ChevronDown, Sparkles, Users, LogOut, Shield } from 'lucide-react';
+import { BookOpen, HelpCircle, ChevronDown, Sparkles, Users, LogOut, Shield, WifiOff } from 'lucide-react';
 import type { TeamMember } from '../types';
 import { getBookTotalVerses } from '../services/kjvService';
 import { getSmartInitials, getRoleAvatarColor } from '../utils/userUtils';
@@ -15,6 +15,8 @@ interface TopbarProps {
   onOpenHelp: () => void;
   onOpenAssistant?: () => void;
   isLiveConnected: boolean;
+  isOnline?: boolean;
+  hasPendingWrites?: boolean;
   onOpenTeamModal?: () => void;
   onOpenSettings?: (subtab?: 'team' | 'books' | 'drafter' | 'connection') => void;
   totalVerses?: number;
@@ -38,13 +40,15 @@ export const Topbar: React.FC<TopbarProps> = ({
   onOpenHelp,
   onOpenAssistant,
   isLiveConnected,
+  isOnline = true,
+  hasPendingWrites = false,
   onOpenTeamModal,
   onOpenSettings: _onOpenSettings,
   totalVerses,
   isSuperAdmin = false,
   previewRoleMode = false,
   onTogglePreviewRole,
-  backendMode = 'sheets',
+  backendMode = 'firestore',
   onSignOut,
   availableRoles,
   onChangeRole
@@ -77,7 +81,19 @@ export const Topbar: React.FC<TopbarProps> = ({
     };
   }, [showUserDropdown]);
 
-  const isLiveSync = backendMode === 'firestore' || isLiveConnected;
+  const isLiveSync = isOnline && !hasPendingWrites && (backendMode === 'firestore' || isLiveConnected);
+  const syncBadgeLabel = !isOnline
+    ? 'Offline • Cached'
+    : hasPendingWrites
+    ? 'Syncing…'
+    : isLiveSync
+    ? 'Live Sync'
+    : 'Offline';
+  const syncBadgeTitle = !isOnline
+    ? 'No internet connection. Viewing cached workspace & KJV scripture; any saved edits are queued locally to sync when back online.'
+    : hasPendingWrites
+    ? 'Syncing queued offline changes to Cloud Firestore…'
+    : 'Connected to Cloud Firestore with real-time sync';
 
   const renderUserAvatar = () => (
     <span className={`avatar ${currentUser.avatarColor || getRoleAvatarColor(currentUser.role)}`}>
@@ -110,7 +126,7 @@ export const Topbar: React.FC<TopbarProps> = ({
           </span>
         </a>
 
-        {/* Passive Live Sync Status Pill (no cloud/firestore/sheets technical jargon) */}
+        {/* Live / Offline / Pending-Sync Status Pill */}
         <span
           className="btn-live-connection"
           style={{
@@ -127,21 +143,25 @@ export const Topbar: React.FC<TopbarProps> = ({
             cursor: 'default',
             userSelect: 'none'
           }}
-          title={isLiveSync ? 'Real-time workspace sync active' : 'Offline sample workspace'}
+          title={syncBadgeTitle}
         >
-          <span
-            className="live-status-dot"
-            style={{
-              width: '0.45rem',
-              height: '0.45rem',
-              borderRadius: '9999px',
-              backgroundColor: isLiveSync ? '#10b981' : '#f59e0b',
-              boxShadow: isLiveSync ? '0 0 6px rgba(16, 185, 129, 0.6)' : 'none',
-              flexShrink: 0
-            }}
-          />
+          {!isOnline ? (
+            <WifiOff size={11} color="#fbbf24" style={{ flexShrink: 0 }} />
+          ) : (
+            <span
+              className="live-status-dot"
+              style={{
+                width: '0.45rem',
+                height: '0.45rem',
+                borderRadius: '9999px',
+                backgroundColor: isLiveSync ? '#10b981' : '#f59e0b',
+                boxShadow: isLiveSync ? '0 0 6px rgba(16, 185, 129, 0.6)' : 'none',
+                flexShrink: 0
+              }}
+            />
+          )}
           <span className="live-status-text">
-            {isLiveSync ? 'Live Sync' : 'Sample Mode'}
+            {syncBadgeLabel}
           </span>
         </span>
       </div>
