@@ -258,6 +258,89 @@ export const DEFAULT_MEMBER_PERMISSIONS: MemberPermissions = {
 
 export type TeamPermissionsMap = Record<string, MemberPermissions>;
 
+export type ActiveTab =
+  | 'focus'
+  | 'committee'
+  | 'final'
+  | 'drafter'
+  | 'analytics'
+  | 'notifications'
+  | 'settings'
+  | 'security';
+
+export type NotificationDiscipline = DisciplineKey | 'final';
+export type NotificationEventType = 'comment' | 'approval';
+
+export interface ActivityThreadDoc {
+  id: string;
+  book: string;
+  bookId: string;
+  chapter: number;
+  verseNumber: number;
+  verse: string;
+  discipline: NotificationDiscipline;
+  lastEventType: NotificationEventType;
+  lastAuthorName: string;
+  lastAuthorEmail: string;
+  lastPreview: string;
+  totalCount: number;
+  commentCount: number;
+  approvalCount: number;
+  updatedAt: string;
+}
+
+export interface ActivityEventDoc {
+  id: string;
+  threadId: string;
+  book: string;
+  bookId: string;
+  chapter: number;
+  verseNumber: number;
+  verse: string;
+  discipline: NotificationDiscipline;
+  eventType: NotificationEventType;
+  authorName: string;
+  authorEmail: string;
+  authorRole: string;
+  preview: string;
+  createdAt: string;
+}
+
+export interface ThreadReadCursor {
+  seenCount: number;
+  readAt: string;
+}
+
+export interface UserNotificationState {
+  email: string;
+  readThreads: Record<string, ThreadReadCursor>;
+  lastMarkedAllReadAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface OpenBookNotificationItem {
+  thread: ActivityThreadDoc;
+  unreadCount: number;
+  isUnread: boolean;
+  disciplineLabel: string;
+}
+
+export interface BookNotificationSummary {
+  book: string;
+  unreadCount: number;
+  verseCount: number;
+  latestAt: string;
+  threads: OpenBookNotificationItem[];
+}
+
+export interface NotificationTarget {
+  book: string;
+  chapter: number;
+  verseNumber: number;
+  verse: string;
+  discipline?: NotificationDiscipline;
+}
+
 export interface PermissionsApiResponse {
   success: boolean;
   permissions?: TeamPermissionsMap;

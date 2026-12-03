@@ -30,7 +30,7 @@ import {
   AlertTriangle,
   Trash2
 } from 'lucide-react';
-import type { VerseItem, TeamMember, ReviewerRole, CommentItem } from '../types';
+import type { VerseItem, TeamMember, ReviewerRole, CommentItem, NotificationDiscipline } from '../types';
 import type { ActiveTab } from './Sidebar';
 import { parseDrafterComments, trimReadingHtml, trimReadingText } from '../utils/drafterParser';
 import { getKjvVerse, getBookTotalVerses } from '../services/kjvService';
@@ -71,6 +71,9 @@ interface FocusModeCardProps {
   onInitBook?: (bookName: string) => Promise<void>;
   onDeleteComment?: (verse: VerseItem, comment: CommentItem) => Promise<void>;
   onUnlockVerse?: (verse: VerseItem) => Promise<void>;
+  unreadByVerse?: Record<string, number>;
+  focusDisciplineTarget?: { key: NotificationDiscipline; nonce: number } | null;
+  onMarkVerseDisciplineRead?: (verse: VerseItem, discipline: NotificationDiscipline) => void;
 }
 
 export const FocusModeCard: React.FC<FocusModeCardProps> = ({
@@ -99,7 +102,10 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
   onOpenPicker,
   onInitBook: _onInitBook,
   onDeleteComment,
-  onUnlockVerse
+  onUnlockVerse,
+  unreadByVerse = {},
+  focusDisciplineTarget,
+  onMarkVerseDisciplineRead
 }) => {
   const { canEdit, hasAdminAccess } = useAuth();
   const isFocusEditable = canEdit('focus');
@@ -338,19 +344,42 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
     return Math.max(0, otherComments.length - lastReadCount);
   };
 
-  // Auto-mark open discussion cards as read on verse change
+  // Auto-open specific discipline/committee card when jumping from a notification
+  useEffect(() => {
+    if (!focusDisciplineTarget) return;
+    const targetKey = focusDisciplineTarget.key;
+    if (targetKey === 'final') {
+      if (hasFinalRole) setWorkspaceMode('final');
+      onMarkVerseDisciplineRead?.(verse, 'final');
+      return;
+    }
+    if (hasReviewOrCommRole) setWorkspaceMode('review');
+    if (targetKey === 'comm') {
+      setIsCommitteeChatCollapsed(false);
+    } else {
+      setCollapsedDisciplines((prev) => ({ ...prev, [targetKey]: false }));
+    }
+    onMarkVerseDisciplineRead?.(verse, targetKey);
+  }, [focusDisciplineTarget?.nonce]);
+
+  // Auto-mark open discussion cards as read on verse change or card expand
   useEffect(() => {
     if (!isCommitteeChatCollapsed) {
       const commComments = (verse.comments || []).filter((c) => matchesCommentDiscipline(c, 'comm'));
       markCommentsAsRead('comm', commComments.length);
+      onMarkVerseDisciplineRead?.(verse, 'comm');
     }
     (['tech', 'style', 'ortho', 'theo'] as const).forEach((key) => {
       if (!collapsedDisciplines[key]) {
         const discComments = (verse.comments || []).filter((c) => matchesCommentDiscipline(c, key));
         markCommentsAsRead(key, discComments.length);
+        onMarkVerseDisciplineRead?.(verse, key);
       }
     });
-  }, [verse.row, verse.verse, isCommitteeChatCollapsed, collapsedDisciplines]);
+    if (isFinalEditorWorkspace) {
+      onMarkVerseDisciplineRead?.(verse, 'final');
+    }
+  }, [verse.row, verse.verse, verse.verseId, isCommitteeChatCollapsed, collapsedDisciplines, isFinalEditorWorkspace]);
 
   // Is verse finalized and locked?
   const isFinalized = Boolean(verse.confirms.final || verse.finalLocked || verse.status === 'Done');
@@ -1686,6 +1715,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                         const isDone = v.status === 'Done';
                         const isUnderReview = v.status === 'Under Review';
                         const isMissingSlot = isVerseMissingDraft(v);
+                        const hasUnread = (unreadByVerse[`${v.chapter}:${v.verseNumber}`] || 0) > 0;
                         return (
                           <button
                             key={getVerseKey(v)}
@@ -1695,6 +1725,7 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                               setShowJumpGrid(false);
                             }}
                             style={{
+                              position: 'relative',
                               padding: '0.375rem 0.25rem',
                               borderRadius: '0.375rem',
                               fontSize: '0.75rem',
@@ -1726,12 +1757,27 @@ export const FocusModeCard: React.FC<FocusModeCardProps> = ({
                               textAlign: 'center'
                             }}
                             title={
-                              isMissingSlot
+                              hasUnread
+                                ? `${v.verse} — Unread updates`
+                                : isMissingSlot
                                 ? `${v.verse} — Not yet uploaded by Drafter`
                                 : `${v.verse} (${v.status})`
                             }
                           >
                             {v.verseNumber}
+                            {hasUnread && (
+                              <span
+                                style={{
+                                  position: 'absolute',
+                                  top: '2px',
+                                  right: '2px',
+                                  width: '6px',
+                                  height: '6px',
+                                  borderRadius: '50%',
+                                  backgroundColor: '#ef4444'
+                                }}
+                              />
+                            )}
                           </button>
                         );
                       })}

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   Eye,
+  Bell,
   BarChart3,
   BookOpen,
   ChevronDown,
@@ -12,11 +13,11 @@ import {
   PanelLeftOpen,
   Shield
 } from 'lucide-react';
-import type { TeamMember, BgTheme } from '../types';
+import type { TeamMember, BgTheme, ActiveTab } from '../types';
 import { getSmartInitials, getRoleAvatarColor } from '../utils/userUtils';
 import { useAuth } from '../contexts/AuthContext';
 
-export type ActiveTab = 'focus' | 'committee' | 'final' | 'drafter' | 'analytics' | 'settings' | 'security';
+export type { ActiveTab };
 
 interface SidebarProps {
   activeTab: ActiveTab;
@@ -24,6 +25,7 @@ interface SidebarProps {
   pendingQueueCount?: number;
   committeePendingCount?: number;
   finalPendingCount?: number;
+  unreadNotificationsCount?: number;
   team: TeamMember[];
   currentUser?: TeamMember;
   currentBook: string;
@@ -65,6 +67,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingQueueCount: _pendingQueueCount = 0,
   committeePendingCount: _committeePendingCount = 0,
   finalPendingCount: _finalPendingCount = 0,
+  unreadNotificationsCount = 0,
   team,
   currentUser,
   currentBook,
@@ -324,6 +327,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </>
         )}
+
+        <button
+          className={`nav-item ${activeTab === 'notifications' ? 'selected' : ''}`}
+          onClick={() => onTabChange('notifications')}
+          title="Recent activity history (last 20 comments & 10 approvals)"
+        >
+          <Bell size={18} />
+          {!isCollapsed && <span>Notifications</span>}
+          {!isCollapsed && unreadNotificationsCount > 0 && (
+            <span
+              style={{
+                fontSize: '0.625rem',
+                fontWeight: 800,
+                backgroundColor: '#2563eb',
+                color: '#ffffff',
+                padding: '1px 6px',
+                borderRadius: '9999px',
+                marginLeft: 'auto'
+              }}
+            >
+              {unreadNotificationsCount}
+            </span>
+          )}
+        </button>
 
         {(canView('analytics') || canView('settings') || hasAdminAccess) && (
           <>

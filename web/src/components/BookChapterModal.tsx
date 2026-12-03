@@ -11,6 +11,7 @@ interface BookChapterModalProps {
   currentChapter: number;
   onSelect: (book: string, chapter: number) => void;
   availableBooks?: string[];
+  unreadByBook?: Record<string, number>;
 }
 
 export const BookChapterModal: React.FC<BookChapterModalProps> = ({
@@ -19,7 +20,8 @@ export const BookChapterModal: React.FC<BookChapterModalProps> = ({
   currentBook,
   currentChapter,
   onSelect,
-  availableBooks = []
+  availableBooks = [],
+  unreadByBook = {}
 }) => {
   const isMobile = useMediaQuery('(max-width: 640px)');
   const [mobileTab, setMobileTab] = useState<'books' | 'chapters'>('chapters');
@@ -320,6 +322,21 @@ export const BookChapterModal: React.FC<BookChapterModalProps> = ({
                           <span style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted, #94a3b8)', fontWeight: 500 }}>
                             {b.chaptersCount} ch
                           </span>
+                          {(unreadByBook[b.name.toLowerCase()] || 0) > 0 && (
+                            <span
+                              style={{
+                                fontSize: '0.625rem',
+                                fontWeight: 800,
+                                padding: '0.08rem 0.35rem',
+                                borderRadius: '9999px',
+                                backgroundColor: 'rgba(239, 68, 68, 0.16)',
+                                color: '#ef4444'
+                              }}
+                              title={`${unreadByBook[b.name.toLowerCase()]} unread notifications`}
+                            >
+                              {unreadByBook[b.name.toLowerCase()]} new
+                            </span>
+                          )}
                         </div>
                         {hasSheet && (
                           <span
@@ -578,6 +595,18 @@ export const BookChapterModal: React.FC<BookChapterModalProps> = ({
                       >
                         {b.name}
                       </span>
+                      {(unreadByBook[b.name.toLowerCase()] || 0) > 0 && (
+                        <span
+                          style={{
+                            width: '7px',
+                            height: '7px',
+                            borderRadius: '50%',
+                            backgroundColor: isSelected ? '#fde047' : '#ef4444',
+                            flexShrink: 0
+                          }}
+                          title={`${unreadByBook[b.name.toLowerCase()]} unread notifications`}
+                        />
+                      )}
                       {hasSheet && (
                         <span
                           style={{

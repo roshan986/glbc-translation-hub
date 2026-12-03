@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   Eye,
+  Bell,
   BarChart3,
   Sliders,
   Menu,
@@ -22,6 +23,7 @@ interface MobileBottomNavProps {
   activeTab: ActiveTab;
   onTabChange: (tab: ActiveTab) => void;
   pendingCount: number;
+  unreadNotificationsCount?: number;
   currentBook: string;
   currentUser?: TeamMember;
   team?: TeamMember[];
@@ -40,6 +42,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   activeTab,
   onTabChange,
   pendingCount,
+  unreadNotificationsCount = 0,
   currentBook,
   currentUser,
   team = [],
@@ -358,6 +361,56 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
                 <X size={18} />
               </button>
             </div>
+
+            {/* ── Notifications History Entry inside Burger Menu Drawer ── */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowMenuSheet(false);
+                onTabChange('notifications');
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.65rem',
+                width: '100%',
+                padding: '0.7rem 0.8rem',
+                marginBottom: '1rem',
+                borderRadius: '0.625rem',
+                backgroundColor: activeTab === 'notifications' ? 'rgba(56, 189, 248, 0.14)' : 'var(--theme-box-bg, #142037)',
+                border: activeTab === 'notifications' ? '1px solid #38bdf8' : '1px solid var(--theme-border, #334155)',
+                color: 'var(--theme-text)',
+                cursor: 'pointer',
+                textAlign: 'left',
+                flexShrink: 0
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', minWidth: 0 }}>
+                <Bell size={17} color="#38bdf8" style={{ flexShrink: 0 }} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: '0.8125rem', fontWeight: 700 }}>Notifications</div>
+                  <div style={{ fontSize: '0.6875rem', color: 'var(--theme-text-muted)' }}>
+                    Last 20 comments · 10 approvals
+                  </div>
+                </div>
+              </div>
+              {unreadNotificationsCount > 0 && (
+                <span
+                  style={{
+                    fontSize: '0.6875rem',
+                    fontWeight: 800,
+                    backgroundColor: '#ef4444',
+                    color: '#ffffff',
+                    padding: '0.1rem 0.45rem',
+                    borderRadius: '9999px',
+                    flexShrink: 0
+                  }}
+                >
+                  {unreadNotificationsCount}
+                </span>
+              )}
+            </button>
 
             {/* ── 1. YOUR TEAM DIRECTORY (Mirroring Desktop Left Sidebar) ── */}
             <div style={{ marginBottom: '1.25rem' }}>

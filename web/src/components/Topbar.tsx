@@ -1,8 +1,15 @@
 import React from 'react';
-import { BookOpen, HelpCircle, ChevronDown, Sparkles, Users, LogOut, Shield, WifiOff } from 'lucide-react';
-import type { TeamMember } from '../types';
+import { Bell, BookOpen, HelpCircle, ChevronDown, Sparkles, Users, LogOut, Shield, WifiOff } from 'lucide-react';
+import type {
+  BookNotificationSummary,
+  NotificationTarget,
+  OpenBookNotificationItem,
+  TeamMember
+} from '../types';
 import { getBookTotalVerses } from '../services/kjvService';
 import { getSmartInitials, getRoleAvatarColor } from '../utils/userUtils';
+import { useMediaQuery } from '../hooks/useMediaQuery';
+import { NotificationPopoverContent } from './NotificationPopoverContent';
 
 interface TopbarProps {
   currentBook: string;
@@ -27,6 +34,13 @@ interface TopbarProps {
   onSignOut?: () => void;
   availableRoles?: string[];
   onChangeRole?: (role: string) => void;
+  unreadNotificationCount?: number;
+  openBookNotificationItems?: OpenBookNotificationItem[];
+  otherBookNotificationSummaries?: BookNotificationSummary[];
+  onNavigateToNotificationTarget?: (target: NotificationTarget) => void;
+  onMarkNotificationThreadRead?: (item: OpenBookNotificationItem) => void;
+  onMarkAllNotificationsRead?: () => void;
+  onOpenNotificationsHistory?: () => void;
 }
 
 export const Topbar: React.FC<TopbarProps> = ({
@@ -51,26 +65,40 @@ export const Topbar: React.FC<TopbarProps> = ({
   backendMode = 'firestore',
   onSignOut,
   availableRoles,
-  onChangeRole
+  onChangeRole,
+  unreadNotificationCount = 0,
+  openBookNotificationItems = [],
+  otherBookNotificationSummaries = [],
+  onNavigateToNotificationTarget,
+  onMarkNotificationThreadRead,
+  onMarkAllNotificationsRead,
+  onOpenNotificationsHistory
 }) => {
+  const isMobile = useMediaQuery('(max-width: 640px)');
   const [showUserDropdown, setShowUserDropdown] = React.useState(false);
+  const [showNotifPopover, setShowNotifPopover] = React.useState(false);
   const [avatarFailed, setAvatarFailed] = React.useState(false);
   const dropdownRef = React.useRef<HTMLDivElement>(null);
+  const notifRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
     setAvatarFailed(false);
   }, [currentUser.avatar, currentUser.email]);
 
   React.useEffect(() => {
-    if (!showUserDropdown) return;
+    if (!showUserDropdown && !showNotifPopover) return;
     const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+      if (showUserDropdown && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setShowUserDropdown(false);
+      }
+      if (showNotifPopover && notifRef.current && !notifRef.current.contains(e.target as Node)) {
+        setShowNotifPopover(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowUserDropdown(false);
+        setShowNotifPopover(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -79,7 +107,7 @@ export const Topbar: React.FC<TopbarProps> = ({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [showUserDropdown]);
+  }, [showUserDropdown, showNotifPopover]);
 
   const isLiveSync = isOnline && !hasPendingWrites && (backendMode === 'firestore' || isLiveConnected);
   const syncBadgeLabel = !isOnline
@@ -198,7 +226,7 @@ export const Topbar: React.FC<TopbarProps> = ({
         <ChevronDown size={14} color="#94a3b8" />
       </div>
 
-      {/* Right: Smart Assistant, Help, Profile */}
+      {/* Right: Smart Assistant, Notifications (Desktop/Tablet), Help, Profile */}
       <div className="topbar-right">
         {onOpenAssistant && (
           <button
@@ -210,6 +238,92 @@ export const Topbar: React.FC<TopbarProps> = ({
             <Sparkles size={13} color="#9333ea" />
             <span className="assistant-btn-text">Smart Assistant</span>
           </button>
+        )}
+
+        {/* Desktop & Tablet Unread Notifications Bell (Hidden on <= 640px Phone to prevent Topbar crowding) */}
+        {!isMobile && (
+          <div ref={notifRef} style={{ position: 'relative' }}>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={`Unread notifications (${unreadNotificationCount})`}
+              title={
+                unreadNotificationCount > 0
+                  ? `${unreadNotificationCount} unread notifications`
+                  : 'Notifications (All caught up)'
+              }
+              onClick={() => {
+                setShowUserDropdown(false);
+                setShowNotifPopover((v) => !v);
+              }}
+              style={{ position: 'relative' }}
+            >
+              <Bell size={18} />
+              {unreadNotificationCount > 0 && (
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: '2px',
+                    right: '2px',
+                    minWidth: '16px',
+                    height: '16px',
+                    padding: '0 4px',
+                    borderRadius: '9999px',
+                    backgroundColor: '#ef4444',
+                    color: '#ffffff',
+                    fontSize: '0.625rem',
+                    fontWeight: 800,
+                    lineHeight: '16px',
+                    textAlign: 'center',
+                    border: '1.5px solid #0f172a'
+                  }}
+                >
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
+            </button>
+
+            {showNotifPopover && (
+              <div
+                className="app-modal-card"
+                style={{
+                  position: 'absolute',
+                  top: '115%',
+                  right: 0,
+                  backgroundColor: 'var(--theme-card-bg)',
+                  border: '1px solid var(--theme-border)',
+                  borderRadius: '0.75rem',
+                  boxShadow: '0 16px 36px -6px rgba(0, 0, 0, 0.45)',
+                  padding: '0.85rem',
+                  zIndex: 60,
+                  width: '23rem',
+                  maxWidth: 'calc(100vw - 1.5rem)',
+                  color: 'var(--theme-text)'
+                }}
+              >
+                <NotificationPopoverContent
+                  currentBook={currentBook}
+                  totalUnreadCount={unreadNotificationCount}
+                  openBookItems={openBookNotificationItems}
+                  otherBookSummaries={otherBookNotificationSummaries}
+                  onNavigateToTarget={(target) => {
+                    setShowNotifPopover(false);
+                    onNavigateToNotificationTarget?.(target);
+                  }}
+                  onOpenBook={(book) => {
+                    setShowNotifPopover(false);
+                    _onSelectBook(book);
+                  }}
+                  onMarkThreadRead={(item) => onMarkNotificationThreadRead?.(item)}
+                  onMarkAllRead={() => onMarkAllNotificationsRead?.()}
+                  onOpenHistory={() => {
+                    setShowNotifPopover(false);
+                    onOpenNotificationsHistory?.();
+                  }}
+                />
+              </div>
+            )}
+          </div>
         )}
 
         <button
@@ -226,10 +340,38 @@ export const Topbar: React.FC<TopbarProps> = ({
         <div ref={dropdownRef} style={{ position: 'relative' }}>
           <button
             className="profile"
-            onClick={() => setShowUserDropdown(!showUserDropdown)}
+            onClick={() => {
+              setShowNotifPopover(false);
+              setShowUserDropdown(!showUserDropdown);
+            }}
             title={`Account: ${currentUser.name} (${currentUser.role})`}
+            style={{ position: 'relative' }}
           >
             {renderUserAvatar()}
+            {isMobile && unreadNotificationCount > 0 && (
+              <span
+                aria-label={`${unreadNotificationCount} unread notifications`}
+                style={{
+                  position: 'absolute',
+                  top: '-2px',
+                  right: '-2px',
+                  minWidth: '15px',
+                  height: '15px',
+                  padding: '0 3px',
+                  borderRadius: '9999px',
+                  backgroundColor: '#ef4444',
+                  color: '#ffffff',
+                  fontSize: '0.5625rem',
+                  fontWeight: 800,
+                  lineHeight: '13px',
+                  textAlign: 'center',
+                  border: '1.5px solid #0f172a',
+                  pointerEvents: 'none'
+                }}
+              >
+                {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+              </span>
+            )}
             <span className="profile-copy">
               <span style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                 <b style={{ color: '#f8fafc' }}>{currentUser.name}</b>
@@ -309,6 +451,39 @@ export const Topbar: React.FC<TopbarProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* Phone (<= 640px): Two-level Unread Notifications directly inside Profile Avatar dropdown */}
+              {isMobile && (
+                <div
+                  style={{
+                    marginBottom: '0.75rem',
+                    paddingBottom: '0.75rem',
+                    borderBottom: '1px solid var(--theme-border)'
+                  }}
+                >
+                  <NotificationPopoverContent
+                    compact
+                    currentBook={currentBook}
+                    totalUnreadCount={unreadNotificationCount}
+                    openBookItems={openBookNotificationItems}
+                    otherBookSummaries={otherBookNotificationSummaries}
+                    onNavigateToTarget={(target) => {
+                      setShowUserDropdown(false);
+                      onNavigateToNotificationTarget?.(target);
+                    }}
+                    onOpenBook={(book) => {
+                      setShowUserDropdown(false);
+                      _onSelectBook(book);
+                    }}
+                    onMarkThreadRead={(item) => onMarkNotificationThreadRead?.(item)}
+                    onMarkAllRead={() => onMarkAllNotificationsRead?.()}
+                    onOpenHistory={() => {
+                      setShowUserDropdown(false);
+                      onOpenNotificationsHistory?.();
+                    }}
+                  />
+                </div>
+              )}
 
               {/* =================================================================== */}
               {/* LAYMAN EXPLANATION FOR SECURE ROLE SWITCHER:                       */}

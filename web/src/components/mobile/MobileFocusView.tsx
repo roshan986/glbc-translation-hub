@@ -21,7 +21,7 @@ import {
   ShieldCheck,
   BookOpen
 } from 'lucide-react';
-import type { VerseItem, TeamMember, ReviewerRole, CommentItem } from '../../types';
+import type { VerseItem, TeamMember, ReviewerRole, CommentItem, NotificationDiscipline } from '../../types';
 import { useAuth } from '../../contexts/AuthContext';
 import type { ActiveTab } from '../Sidebar';
 import { parseDrafterComments, trimReadingHtml } from '../../utils/drafterParser';
@@ -72,6 +72,9 @@ interface MobileFocusViewProps {
   onSelectUserRole?: (role: string) => void;
   onDeleteComment?: (verse: VerseItem, comment: CommentItem) => Promise<void>;
   onUnlockVerse?: (verse: VerseItem) => Promise<void>;
+  unreadByVerse?: Record<string, number>;
+  focusDisciplineTarget?: { key: NotificationDiscipline; nonce: number } | null;
+  onMarkVerseDisciplineRead?: (verse: VerseItem, discipline: NotificationDiscipline) => void;
 }
 
 export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
@@ -95,7 +98,10 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
   onSubmitFinal,
   onSelectUserRole: _onSelectUserRole,
   onDeleteComment,
-  onUnlockVerse
+  onUnlockVerse,
+  unreadByVerse = {},
+  focusDisciplineTarget,
+  onMarkVerseDisciplineRead
 }) => {
   const { hasAdminAccess, canEdit } = useAuth();
   const isFocusEditable = canEdit('focus');
@@ -223,6 +229,26 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
     if (!currentUser?.role) return;
     setDrawerDiscipline(roleToDrawerDiscipline(currentUser.role));
   }, [currentUser?.role]);
+
+  // Auto-open deliberation drawer on target discipline when jumping from a notification
+  useEffect(() => {
+    if (!focusDisciplineTarget || !verse) return;
+    if (focusDisciplineTarget.key === 'final') {
+      onMarkVerseDisciplineRead?.(verse, 'final');
+      return;
+    }
+    setDrawerDiscipline(focusDisciplineTarget.key);
+    setShowDeliberationDrawer(true);
+    onMarkVerseDisciplineRead?.(verse, focusDisciplineTarget.key);
+  }, [focusDisciplineTarget?.nonce]);
+
+  // Auto-mark opened deliberation drawer's verse-discipline as read
+  useEffect(() => {
+    if (!verse) return;
+    if (showDeliberationDrawer) {
+      onMarkVerseDisciplineRead?.(verse, drawerDiscipline);
+    }
+  }, [showDeliberationDrawer, drawerDiscipline, verse?.verseId, verse?.verse]);
 
   // Canonical KJV English verse resolution (instant if oldReading is English, else fetch from kjvService)
   const isOldReadingEnglish = useMemo(() => {
@@ -879,6 +905,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                   const isCurrent = idx === currentIndex;
                   const isDone = v.status === 'Done';
                   const isMissingSlot = isVerseMissingDraft(v);
+                  const hasUnread = (unreadByVerse[`${v.chapter}:${v.verseNumber}`] || 0) > 0;
                   const isUnderReview =
                     v.status === 'Under Review' ||
                     v.status === 'Awaiting Review' ||
@@ -892,6 +919,7 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                         setShowJumpGrid(false);
                       }}
                       style={{
+                        position: 'relative',
                         aspectRatio: '1',
                         display: 'flex',
                         alignItems: 'center',
@@ -926,12 +954,27 @@ export const MobileFocusView: React.FC<MobileFocusViewProps> = ({
                         transition: 'all 0.12s ease'
                       }}
                       title={
-                        isMissingSlot
+                        hasUnread
+                          ? `${v.verse} — Unread updates`
+                          : isMissingSlot
                           ? `${v.verse} — Not yet uploaded by Drafter`
                           : `${v.verse} (${v.status})`
                       }
                     >
                       {v.verseNumber}
+                      {hasUnread && (
+                        <span
+                          style={{
+                            position: 'absolute',
+                            top: '3px',
+                            right: '3px',
+                            width: '6px',
+                            height: '6px',
+                            borderRadius: '50%',
+                            backgroundColor: '#ef4444'
+                          }}
+                        />
+                      )}
                     </button>
                   );
                 })}

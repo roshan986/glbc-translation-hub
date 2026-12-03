@@ -26,7 +26,26 @@ import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { LoginPage } from './components/LoginPage';
 import { AdminPinModal } from './components/AdminPinModal';
 import { SecurityConsole } from './components/SecurityConsole';
-import type { VerseItem, TeamMember, ReviewerRole, BookAnalytics, ParsedImportVerse, VerseApprovals, VerseConfirms, BgTheme, CommentItem, MemberScope, DisciplineKey } from './types';
+import { NotificationsView } from './components/NotificationsView';
+import type {
+  VerseItem,
+  TeamMember,
+  ReviewerRole,
+  BookAnalytics,
+  ParsedImportVerse,
+  VerseApprovals,
+  VerseConfirms,
+  BgTheme,
+  CommentItem,
+  MemberScope,
+  DisciplineKey,
+  ActivityThreadDoc,
+  ActivityEventDoc,
+  UserNotificationState,
+  NotificationDiscipline,
+  NotificationTarget,
+  OpenBookNotificationItem
+} from './types';
 import {
   fetchVerses,
   fetchInitialBundle,
@@ -61,15 +80,26 @@ import {
   softDeleteFirestoreComment,
   roleToDisciplineKey,
   deriveVerseStatus,
+  bookIdFromName,
+  subscribeActivityThreads,
+  subscribeActivityEvents,
+  subscribeUserNotificationState,
+  markNotificationThreadsRead,
+  markAllNotificationsReadForUser,
   type FirestoreSyncMeta
 } from './services/firestoreService';
 import { roleToReviewKey } from './utils/commentSync';
 import { computeVerseApprovals, formatApprovalSignature, isMemberScopedToVerse, sanitizeEmailKey } from './utils/approvalEngine';
+import {
+  buildActivityThreadId,
+  buildRecentNotificationHistory,
+  computeTwoLevelNotifications
+} from './utils/notificationEngine';
 import { getVerseKey, hasDrafterProposal, isVerseMissingDraft } from './utils/verseKey';
 import { showToast } from './utils/toast';
 import { getBookTotalVerses, warmKjvOfflineCache } from './services/kjvService';
 import { warmKjvStrongsOfflineCache } from './services/kjvStrongsService';
-import { Eye, BarChart3, Sliders, WifiOff, RefreshCw } from 'lucide-react';
+import { Eye, Bell, BarChart3, Sliders, WifiOff, RefreshCw } from 'lucide-react';
 
 interface AppContentProps {
   onTeamSync?: (team: TeamMember[]) => void;
@@ -173,6 +203,12 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       : isLiveApiConfigured()
   );
   const [pendingTargetVerse, setPendingTargetVerse] = useState<string | null>(initialVerseTarget);
+  const pendingTargetVerseRef = useRef<string | null>(initialVerseTarget);
+  pendingTargetVerseRef.current = pendingTargetVerse;
+  const [focusDisciplineTarget, setFocusDisciplineTarget] = useState<{ key: NotificationDiscipline; nonce: number } | null>(null);
+  const [activityThreads, setActivityThreads] = useState<ActivityThreadDoc[]>([]);
+  const [activityEvents, setActivityEvents] = useState<ActivityEventDoc[]>([]);
+  const [userNotifState, setUserNotifState] = useState<UserNotificationState | null>(null);
   const isMobile = useMediaQuery('(max-width: 640px)');
   const isTablet = useMediaQuery('(min-width: 641px) and (max-width: 1024px)');
 
@@ -390,11 +426,13 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
 
         if (isFirstSnapshot) {
           isFirstSnapshot = false;
-          if (pendingTargetVerse && liveVerses.length > 0) {
-            const cleanTarget = pendingTargetVerse.toLowerCase().replace(/\s+/g, '');
+          const activeTarget = pendingTargetVerseRef.current;
+          if (activeTarget && liveVerses.length > 0) {
+            const cleanTarget = activeTarget.toLowerCase().replace(/\s+/g, '');
             const idx = liveVerses.findIndex(
               (v) =>
                 v.verse.toLowerCase().replace(/\s+/g, '') === cleanTarget ||
+                `${v.chapter}:${v.verseNumber}` === cleanTarget ||
                 v.verse.toLowerCase().includes(cleanTarget)
             );
             if (idx !== -1) {
@@ -414,6 +452,139 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
 
     return () => unsubscribe();
   }, [backendMode, authUser, currentBook, currentChapter]);
+
+  // Real-time Notifications subscriptions (two-level unread threads + 20/10 history + cross-device read state)
+  useEffect(() => {
+    if (backendMode !== 'firestore' || !authUser?.email) return;
+    const unsubThreads = subscribeActivityThreads(setActivityThreads);
+    const unsubEvents = subscribeActivityEvents(setActivityEvents);
+    const unsubUserState = subscribeUserNotificationState(authUser.email, setUserNotifState);
+    return () => {
+      unsubThreads();
+      unsubEvents();
+      unsubUserState();
+    };
+  }, [backendMode, authUser?.email]);
+
+  const twoLevelNotifications = React.useMemo(
+    () =>
+      computeTwoLevelNotifications(
+        activityThreads,
+        userNotifState,
+        currentBook,
+        currentUser,
+        isSuperAdmin
+      ),
+    [activityThreads, userNotifState, currentBook, currentUser, isSuperAdmin]
+  );
+
+  const recentNotificationHistory = React.useMemo(
+    () => buildRecentNotificationHistory(activityEvents, currentUser, isSuperAdmin),
+    [activityEvents, currentUser, isSuperAdmin]
+  );
+
+  const applyOptimisticReadEntries = (entries: Array<{ threadId: string; seenCount: number }>) => {
+    if (!authUser?.email || entries.length === 0) return;
+    const emailLower = authUser.email.trim().toLowerCase();
+    const nowIso = new Date().toISOString();
+    setUserNotifState((prev) => {
+      const nextReadThreads = { ...(prev?.readThreads || {}) };
+      let changed = false;
+      for (const { threadId, seenCount } of entries) {
+        const prevCount = nextReadThreads[threadId]?.seenCount ?? -1;
+        if (seenCount > prevCount) {
+          nextReadThreads[threadId] = { seenCount, readAt: nowIso };
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      return {
+        email: emailLower,
+        readThreads: nextReadThreads,
+        lastMarkedAllReadAt: prev?.lastMarkedAllReadAt || null,
+        updatedAt: nowIso
+      };
+    });
+    void markNotificationThreadsRead(emailLower, entries);
+  };
+
+  const handleMarkThreadItemRead = (item: OpenBookNotificationItem) => {
+    applyOptimisticReadEntries([{ threadId: item.thread.id, seenCount: item.thread.totalCount }]);
+  };
+
+  const handleMarkVerseDisciplineRead = (verse: VerseItem, discipline: NotificationDiscipline) => {
+    const bookId = bookIdFromName(verse.book || currentBook);
+    const threadId = buildActivityThreadId(bookId, verse.chapter, verse.verseNumber, discipline);
+    const thread = activityThreads.find((t) => t.id === threadId);
+    if (!thread) return;
+    applyOptimisticReadEntries([{ threadId, seenCount: thread.totalCount }]);
+  };
+
+  const handleMarkAllNotificationsRead = () => {
+    if (!authUser?.email) return;
+    const emailLower = authUser.email.trim().toLowerCase();
+    const nowIso = new Date().toISOString();
+    setUserNotifState((prev) => {
+      const nextReadThreads = { ...(prev?.readThreads || {}) };
+      for (const t of activityThreads) {
+        const prevCount = nextReadThreads[t.id]?.seenCount ?? 0;
+        if (t.totalCount > prevCount) {
+          nextReadThreads[t.id] = { seenCount: t.totalCount, readAt: nowIso };
+        }
+      }
+      return {
+        email: emailLower,
+        readThreads: nextReadThreads,
+        lastMarkedAllReadAt: nowIso,
+        updatedAt: nowIso
+      };
+    });
+    void markAllNotificationsReadForUser(emailLower, activityThreads);
+  };
+
+  const handleNavigateToNotificationTarget = (target: NotificationTarget) => {
+    setActiveTab('focus');
+    if (target.discipline) {
+      setFocusDisciplineTarget({ key: target.discipline, nonce: Date.now() });
+    }
+
+    const sameBook = target.book.trim().toLowerCase() === currentBook.trim().toLowerCase();
+    const sameChapter = target.chapter === currentChapter;
+
+    if (sameBook && sameChapter) {
+      const idx = verses.findIndex(
+        (v) =>
+          v.verseNumber === target.verseNumber ||
+          (target.verse && v.verse.toLowerCase().replace(/\s+/g, '') === target.verse.toLowerCase().replace(/\s+/g, ''))
+      );
+      if (idx !== -1) {
+        setCurrentVerseIndex(idx);
+      }
+      if (target.discipline) {
+        const bookId = bookIdFromName(target.book);
+        const threadId = buildActivityThreadId(bookId, target.chapter, target.verseNumber, target.discipline);
+        const thread = activityThreads.find((t) => t.id === threadId);
+        if (thread) applyOptimisticReadEntries([{ threadId, seenCount: thread.totalCount }]);
+      }
+      return;
+    }
+
+    if (!sameBook) {
+      setVerses([]);
+      setAnalytics(null);
+      setCurrentVerseIndex(0);
+    }
+    setPendingTargetVerse(target.verse || `${target.chapter}:${target.verseNumber}`);
+    setCurrentBook(target.book);
+    setCurrentChapter(target.chapter);
+
+    if (target.discipline) {
+      const bookId = bookIdFromName(target.book);
+      const threadId = buildActivityThreadId(bookId, target.chapter, target.verseNumber, target.discipline);
+      const thread = activityThreads.find((t) => t.id === threadId);
+      if (thread) applyOptimisticReadEntries([{ threadId, seenCount: thread.totalCount }]);
+    }
+  };
 
   // CAR-02: Live real-time analytics subscription (Firestore mode only).
   // onSnapshot fires immediately with current data and again on every write,
@@ -1273,7 +1444,14 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       <Topbar
         currentBook={currentBook}
         books={books}
-        onSelectBook={setCurrentBook}
+        onSelectBook={(book) => {
+          if (book.toLowerCase() !== currentBook.toLowerCase()) {
+            setVerses([]);
+            setAnalytics(null);
+            setCurrentVerseIndex(0);
+          }
+          setCurrentBook(book);
+        }}
         onOpenBookModal={() => setShowBookModal(true)}
         currentUser={currentUser}
         team={team}
@@ -1296,6 +1474,13 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           setActiveRole(newRole);
           setCurrentUser((u) => (u ? { ...u, role: newRole } : null));
         }}
+        unreadNotificationCount={twoLevelNotifications.totalUnreadCount}
+        openBookNotificationItems={twoLevelNotifications.openBookItems}
+        otherBookNotificationSummaries={twoLevelNotifications.otherBookSummaries}
+        onNavigateToNotificationTarget={handleNavigateToNotificationTarget}
+        onMarkNotificationThreadRead={handleMarkThreadItemRead}
+        onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+        onOpenNotificationsHistory={() => setActiveTab('notifications')}
       />
 
       <div className="workspace">
@@ -1306,6 +1491,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           pendingQueueCount={pendingCount}
           committeePendingCount={committeePendingCount}
           finalPendingCount={finalPendingCount}
+          unreadNotificationsCount={twoLevelNotifications.totalUnreadCount}
           team={team}
           currentUser={currentUser || undefined}
           currentBook={currentBook}
@@ -1365,6 +1551,29 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 <Eye size={16} /> Focus
               </button>
             )}
+            <button
+              type="button"
+              className={activeTab === 'notifications' ? 'active' : ''}
+              onClick={() => setActiveTab('notifications')}
+              style={{ position: 'relative' }}
+            >
+              <Bell size={16} /> Notifications
+              {twoLevelNotifications.totalUnreadCount > 0 && (
+                <span
+                  style={{
+                    fontSize: '0.625rem',
+                    fontWeight: 800,
+                    backgroundColor: '#ef4444',
+                    color: '#ffffff',
+                    padding: '0 5px',
+                    borderRadius: '9999px',
+                    lineHeight: '15px'
+                  }}
+                >
+                  {twoLevelNotifications.totalUnreadCount}
+                </span>
+              )}
+            </button>
             {canView('settings') && (
               <button
                 type="button"
@@ -1419,6 +1628,9 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 }}
                 onDeleteComment={handleDeleteComment}
                 onUnlockVerse={hasAdminAccess ? handleUnlockVerse : undefined}
+                unreadByVerse={twoLevelNotifications.unreadByVerseInOpenBook}
+                focusDisciplineTarget={focusDisciplineTarget}
+                onMarkVerseDisciplineRead={handleMarkVerseDisciplineRead}
               />
             ) : (
               <FocusModeCard
@@ -1458,6 +1670,9 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
                 onInitBook={handleInitBookSheet}
                 onDeleteComment={handleDeleteComment}
                 onUnlockVerse={hasAdminAccess ? handleUnlockVerse : undefined}
+                unreadByVerse={twoLevelNotifications.unreadByVerseInOpenBook}
+                focusDisciplineTarget={focusDisciplineTarget}
+                onMarkVerseDisciplineRead={handleMarkVerseDisciplineRead}
               />
             )
           )}
@@ -1581,6 +1796,31 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
             )
           )}
 
+          {activeTab === 'notifications' && (
+            <NotificationsView
+              currentBook={currentBook}
+              totalUnreadCount={twoLevelNotifications.totalUnreadCount}
+              openBookItems={twoLevelNotifications.openBookItems}
+              otherBookSummaries={twoLevelNotifications.otherBookSummaries}
+              commentsHistory={recentNotificationHistory.comments}
+              approvalsHistory={recentNotificationHistory.approvals}
+              combinedHistory={recentNotificationHistory.combined}
+              threads={activityThreads}
+              userNotifState={userNotifState}
+              onNavigateToTarget={handleNavigateToNotificationTarget}
+              onOpenBook={(book) => {
+                if (book.toLowerCase() !== currentBook.toLowerCase()) {
+                  setVerses([]);
+                  setAnalytics(null);
+                  setCurrentVerseIndex(0);
+                }
+                setCurrentBook(book);
+                setActiveTab('focus');
+              }}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+            />
+          )}
+
           {activeTab === 'security' && hasAdminAccess && (
             <SecurityConsole
               team={team}
@@ -1597,6 +1837,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         pendingCount={pendingCount}
+        unreadNotificationsCount={twoLevelNotifications.totalUnreadCount}
         currentBook={currentBook}
         currentUser={currentUser || undefined}
         team={team}
@@ -1661,6 +1902,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
           setCurrentChapter(c);
         }}
         availableBooks={books}
+        unreadByBook={twoLevelNotifications.unreadByBook}
       />
 
       {/* Team Directory & Role Management Modal (Task 4.3) */}

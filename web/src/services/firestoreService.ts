@@ -16,6 +16,7 @@ import {
   onSnapshot,
   writeBatch,
   serverTimestamp,
+  increment,
   Timestamp,
   deleteField,
   type DocumentReference,
@@ -33,18 +34,22 @@ import type {
   ReviewerRole,
   CommentItem,
   DisciplineKey,
-  ReviewerApprovalRecord,
-  StageSnapshotRecord,
   TeamPermissionsMap,
   VerseConfirms,
   VerseReviews,
   ParsedImportVerse,
-  MemberScope
+  MemberScope,
+  ActivityThreadDoc,
+  ActivityEventDoc,
+  UserNotificationState,
+  NotificationDiscipline,
+  NotificationEventType
 } from '../types';
 import { computeVerseApprovals, isMemberScopedToVerse, sanitizeEmailKey } from '../utils/approvalEngine';
+import { buildActivityThreadId } from '../utils/notificationEngine';
 import { computeBookAnalyticsFromDocs } from '../utils/analyticsHelpers';
 import { parseAllReviewsToComments } from '../utils/commentSync';
-import { getBookTotalVerses, getBookChaptersCount, getKjvVerse, getCanonicalReferenceVerses, mergeWithCanonicalChapter } from './kjvService';
+import { getBookTotalVerses, getBookChaptersCount, getKjvVerse, mergeWithCanonicalChapter } from './kjvService';
 import { getRoleAvatarColor } from '../utils/userUtils';
 
 // Test artifacts identified during Testing/testing.docx audit (VULN-02)
@@ -950,6 +955,49 @@ export async function submitFirestoreReview(payload: {
         createdAt: serverTimestamp(),
         deleted: false
       });
+
+      const notifEventType: NotificationEventType = cleanComment ? 'comment' : 'approval';
+      const threadId = buildActivityThreadId(bookId, payload.chapter, payload.verseNumber, discKey);
+      const threadRef = doc(db, 'activity_threads', threadId);
+      const previewText = (cleanComment || 'Approved (Y)').slice(0, 140);
+
+      batch.set(
+        threadRef,
+        {
+          book: payload.book,
+          bookId,
+          chapter: payload.chapter,
+          verseNumber: payload.verseNumber,
+          verse: payload.verseRef,
+          discipline: discKey,
+          lastEventType: notifEventType,
+          lastAuthorName: payload.userName,
+          lastAuthorEmail: emailLower,
+          lastPreview: previewText,
+          totalCount: increment(1),
+          commentCount: increment(cleanComment ? 1 : 0),
+          approvalCount: increment(isApproval ? 1 : 0),
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      const eventRef = doc(collection(db, 'activity_events'));
+      batch.set(eventRef, {
+        threadId,
+        book: payload.book,
+        bookId,
+        chapter: payload.chapter,
+        verseNumber: payload.verseNumber,
+        verse: payload.verseRef,
+        discipline: discKey,
+        eventType: notifEventType,
+        authorName: payload.userName,
+        authorEmail: emailLower,
+        authorRole: disciplineKeyToRoleName(discKey),
+        preview: previewText,
+        createdAt: serverTimestamp()
+      });
     }
 
     // 2. Update discrete per-reviewer approval record
@@ -1098,16 +1146,57 @@ export async function submitFirestoreFinal(payload: {
 
     if (isDone) {
       const commentRef = doc(collection(db, 'books', bookId, 'verses', vId, 'comments'));
+      const finalPreview = 'Final Kannada reading signed off and locked.';
       batch.set(commentRef, {
         discipline: 'final',
         authorName: payload.userName,
         authorEmail: emailLower,
         authorRole: 'Final Editor',
-        text: 'Final Kannada reading signed off and locked.',
+        text: finalPreview,
         isApproval: true,
         approvalStatus: 'Y',
         createdAt: serverTimestamp(),
         deleted: false
+      });
+
+      const threadId = buildActivityThreadId(bookId, payload.chapter, payload.verseNumber, 'final');
+      const threadRef = doc(db, 'activity_threads', threadId);
+      batch.set(
+        threadRef,
+        {
+          book: payload.book,
+          bookId,
+          chapter: payload.chapter,
+          verseNumber: payload.verseNumber,
+          verse: payload.verseRef,
+          discipline: 'final',
+          lastEventType: 'approval',
+          lastAuthorName: payload.userName,
+          lastAuthorEmail: emailLower,
+          lastPreview: finalPreview,
+          totalCount: increment(1),
+          commentCount: increment(0),
+          approvalCount: increment(1),
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      const eventRef = doc(collection(db, 'activity_events'));
+      batch.set(eventRef, {
+        threadId,
+        book: payload.book,
+        bookId,
+        chapter: payload.chapter,
+        verseNumber: payload.verseNumber,
+        verse: payload.verseRef,
+        discipline: 'final',
+        eventType: 'approval',
+        authorName: payload.userName,
+        authorEmail: emailLower,
+        authorRole: 'Final Editor',
+        preview: finalPreview,
+        createdAt: serverTimestamp()
       });
     }
 
@@ -1974,5 +2063,276 @@ export async function exportFirestoreFullBackup(): Promise<{ success: boolean; j
   } catch (err) {
     console.error('exportFirestoreFullBackup error:', err);
     return { success: false, error: String(err) };
+  }
+}
+
+// =============================================================================
+// TWO-LEVEL NOTIFICATION SUBSCRIPTIONS & CROSS-DEVICE READ STATE
+// =============================================================================
+
+function toIsoTimestamp(val: unknown): string {
+  if (!val) return new Date().toISOString();
+  if (typeof val === 'string') return val;
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof (val as { toDate?: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function getNotifStorageKey(emailLower: string): string {
+  return `glbc_user_notif_state_${emailLower}`;
+}
+
+function readCachedUserNotifState(emailLower: string): UserNotificationState {
+  const empty: UserNotificationState = { email: emailLower, readThreads: {}, lastMarkedAllReadAt: null };
+  if (typeof window === 'undefined') return empty;
+  try {
+    const raw = localStorage.getItem(getNotifStorageKey(emailLower));
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as UserNotificationState;
+    return {
+      email: emailLower,
+      readThreads: parsed.readThreads || {},
+      lastMarkedAllReadAt: parsed.lastMarkedAllReadAt || null,
+      updatedAt: parsed.updatedAt || null
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeCachedUserNotifState(emailLower: string, state: UserNotificationState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(getNotifStorageKey(emailLower), JSON.stringify(state));
+  } catch {}
+}
+
+export function subscribeActivityThreads(
+  onData: (threads: ActivityThreadDoc[]) => void,
+  maxThreads = 250
+): () => void {
+  if (!db) {
+    onData([]);
+    return () => {};
+  }
+
+  const q = query(
+    collection(db, 'activity_threads'),
+    orderBy('updatedAt', 'desc'),
+    limit(maxThreads)
+  );
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const threads: ActivityThreadDoc[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        threads.push({
+          id: docSnap.id,
+          book: String(d.book || 'Romans'),
+          bookId: String(d.bookId || bookIdFromName(String(d.book || 'Romans'))),
+          chapter: Number(d.chapter || 1),
+          verseNumber: Number(d.verseNumber || 1),
+          verse: String(d.verse || ''),
+          discipline: (d.discipline || 'tech') as NotificationDiscipline,
+          lastEventType: (d.lastEventType || 'comment') as NotificationEventType,
+          lastAuthorName: String(d.lastAuthorName || 'Team Member'),
+          lastAuthorEmail: String(d.lastAuthorEmail || ''),
+          lastPreview: String(d.lastPreview || ''),
+          totalCount: Number(d.totalCount || 0),
+          commentCount: Number(d.commentCount || 0),
+          approvalCount: Number(d.approvalCount || 0),
+          updatedAt: toIsoTimestamp(d.updatedAt)
+        });
+      });
+      onData(threads);
+    },
+    (err) => {
+      console.warn('subscribeActivityThreads warning:', err);
+    }
+  );
+}
+
+export function subscribeActivityEvents(
+  onData: (events: ActivityEventDoc[]) => void,
+  maxEvents = 120
+): () => void {
+  if (!db) {
+    onData([]);
+    return () => {};
+  }
+
+  const q = query(
+    collection(db, 'activity_events'),
+    orderBy('createdAt', 'desc'),
+    limit(maxEvents)
+  );
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const events: ActivityEventDoc[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        events.push({
+          id: docSnap.id,
+          threadId: String(d.threadId || ''),
+          book: String(d.book || 'Romans'),
+          bookId: String(d.bookId || bookIdFromName(String(d.book || 'Romans'))),
+          chapter: Number(d.chapter || 1),
+          verseNumber: Number(d.verseNumber || 1),
+          verse: String(d.verse || ''),
+          discipline: (d.discipline || 'tech') as NotificationDiscipline,
+          eventType: (d.eventType || 'comment') as NotificationEventType,
+          authorName: String(d.authorName || 'Team Member'),
+          authorEmail: String(d.authorEmail || ''),
+          authorRole: String(d.authorRole || ''),
+          preview: String(d.preview || ''),
+          createdAt: toIsoTimestamp(d.createdAt)
+        });
+      });
+      onData(events);
+    },
+    (err) => {
+      console.warn('subscribeActivityEvents warning:', err);
+    }
+  );
+}
+
+export function subscribeUserNotificationState(
+  userEmail: string,
+  onData: (state: UserNotificationState) => void
+): () => void {
+  const emailLower = userEmail.trim().toLowerCase();
+  if (!emailLower) {
+    onData({ email: '', readThreads: {}, lastMarkedAllReadAt: null });
+    return () => {};
+  }
+
+  onData(readCachedUserNotifState(emailLower));
+
+  if (!db) return () => {};
+
+  const ref = doc(db, 'user_notifications', emailLower);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        const cached = readCachedUserNotifState(emailLower);
+        onData(cached);
+        return;
+      }
+      const d = snap.data();
+      const state: UserNotificationState = {
+        email: emailLower,
+        readThreads: (d.readThreads as UserNotificationState['readThreads']) || {},
+        lastMarkedAllReadAt: d.lastMarkedAllReadAt ? String(d.lastMarkedAllReadAt) : null,
+        updatedAt: d.updatedAt ? toIsoTimestamp(d.updatedAt) : null
+      };
+      writeCachedUserNotifState(emailLower, state);
+      onData(state);
+    },
+    (err) => {
+      console.warn('subscribeUserNotificationState warning:', err);
+    }
+  );
+}
+
+export async function markNotificationThreadsRead(
+  userEmail: string,
+  entries: Array<{ threadId: string; seenCount: number }>
+): Promise<void> {
+  const emailLower = userEmail.trim().toLowerCase();
+  if (!emailLower || entries.length === 0) return;
+
+  const nowIso = new Date().toISOString();
+  const cached = readCachedUserNotifState(emailLower);
+  const nextReadThreads = { ...cached.readThreads };
+  const firestorePatch: Record<string, { seenCount: number; readAt: string }> = {};
+
+  let changed = false;
+  for (const { threadId, seenCount } of entries) {
+    const prevCount = nextReadThreads[threadId]?.seenCount ?? -1;
+    if (seenCount > prevCount) {
+      const cursor = { seenCount, readAt: nowIso };
+      nextReadThreads[threadId] = cursor;
+      firestorePatch[threadId] = cursor;
+      changed = true;
+    }
+  }
+
+  if (!changed) return;
+
+  const nextState: UserNotificationState = {
+    ...cached,
+    email: emailLower,
+    readThreads: nextReadThreads,
+    updatedAt: nowIso
+  };
+  writeCachedUserNotifState(emailLower, nextState);
+
+  if (!db) return;
+  try {
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, 'user_notifications', emailLower),
+      {
+        email: emailLower,
+        readThreads: firestorePatch,
+        updatedAt: serverTimestamp()
+      },
+      { merge: true }
+    );
+    await commitBatchResilient(batch);
+  } catch (err) {
+    console.warn('markNotificationThreadsRead warning:', err);
+  }
+}
+
+export async function markAllNotificationsReadForUser(
+  userEmail: string,
+  threads: ActivityThreadDoc[]
+): Promise<void> {
+  const emailLower = userEmail.trim().toLowerCase();
+  if (!emailLower) return;
+
+  const nowIso = new Date().toISOString();
+  const cached = readCachedUserNotifState(emailLower);
+  const nextReadThreads = { ...cached.readThreads };
+
+  for (const t of threads) {
+    const prev = nextReadThreads[t.id]?.seenCount ?? 0;
+    if (t.totalCount > prev) {
+      nextReadThreads[t.id] = { seenCount: t.totalCount, readAt: nowIso };
+    }
+  }
+
+  const nextState: UserNotificationState = {
+    email: emailLower,
+    readThreads: nextReadThreads,
+    lastMarkedAllReadAt: nowIso,
+    updatedAt: nowIso
+  };
+  writeCachedUserNotifState(emailLower, nextState);
+
+  if (!db) return;
+  try {
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, 'user_notifications', emailLower),
+      {
+        email: emailLower,
+        readThreads: nextReadThreads,
+        lastMarkedAllReadAt: nowIso,
+        updatedAt: serverTimestamp()
+      },
+      { merge: true }
+    );
+    await commitBatchResilient(batch);
+  } catch (err) {
+    console.warn('markAllNotificationsReadForUser warning:', err);
   }
 }
