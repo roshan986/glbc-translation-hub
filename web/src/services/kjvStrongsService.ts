@@ -105,55 +105,180 @@ const BOOK_CODE_MAP: Record<string, string> = {
   rev: 'REV'
 };
 
+import { cleanBookName } from './kjvService';
+
 // In-memory cache for loaded book data
 const bookCache: Record<string, KjvStrongsBookData> = {};
+const inFlightLoads = new Map<string, Promise<KjvStrongsBookData | null>>();
+const KJV_STRONGS_CACHE_NAME = 'glbc-kjv-strongs-offline-v1';
+let strongsWarmAllStarted = false;
+const ALL_NT_CODES = Array.from(new Set(Object.values(BOOK_CODE_MAP)));
+
+function resolveNtBookCode(bookName: string): string | null {
+  const clean = cleanBookName(bookName).toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ');
+  return BOOK_CODE_MAP[clean] || null;
+}
+
+/**
+ * Returns true when the given book belongs to the 27-book New Testament Greek dataset.
+ */
+export function isNtBook(bookName: string): boolean {
+  return resolveNtBookCode(bookName) !== null;
+}
 
 /**
  * Normalizes book name to standard 3-letter uppercase book code
  */
 export function getBookCode(bookName: string): string {
-  const clean = bookName.trim().toLowerCase();
-  return BOOK_CODE_MAP[clean] || 'ROM';
+  return resolveNtBookCode(bookName) || 'ROM';
+}
+
+async function readStrongsFromCacheStorage(assetUrl: string): Promise<KjvStrongsBookData | null> {
+  if (typeof window === 'undefined' || !('caches' in window)) return null;
+  try {
+    // ignoreSearch matches Workbox precache entries tagged with ?__WB_REVISION__=...
+    const cachedRes = await window.caches.match(assetUrl, { ignoreSearch: true });
+    if (cachedRes && cachedRes.ok) {
+      return (await cachedRes.json()) as KjvStrongsBookData;
+    }
+  } catch {}
+  return null;
+}
+
+async function writeStrongsToCacheStorage(assetUrl: string, res: Response): Promise<void> {
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  try {
+    const cache = await window.caches.open(KJV_STRONGS_CACHE_NAME);
+    await cache.put(assetUrl, res);
+  } catch {}
 }
 
 /**
  * Loads authentic KJV Strong's dataset for a New Testament book from web/public/kjv-strongs/
  */
 export async function loadKjvStrongsBook(bookName: string): Promise<KjvStrongsBookData | null> {
-  const code = getBookCode(bookName);
+  const code = resolveNtBookCode(bookName);
+  if (!code) return null;
+
   if (bookCache[code]) {
     return bookCache[code];
   }
 
-  // Check sessionStorage
-  if (typeof window !== 'undefined') {
-    try {
-      const cached = sessionStorage.getItem(`kjv_strongs_${code}`);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        bookCache[code] = parsed;
-        return parsed;
-      }
-    } catch (e) {}
+  const existingLoad = inFlightLoads.get(code);
+  if (existingLoad) {
+    return existingLoad;
   }
+
+  const loadPromise = (async (): Promise<KjvStrongsBookData | null> => {
+    // 1. Check sessionStorage (fast synchronous hit if under quota)
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = sessionStorage.getItem(`kjv_strongs_${code}`);
+        if (cached) {
+          const parsed = JSON.parse(cached) as KjvStrongsBookData;
+          bookCache[code] = parsed;
+          return parsed;
+        }
+      } catch {}
+    }
+
+    const assetUrl = `/kjv-strongs/${code}.json`;
+
+    // 2. If offline, read directly from CacheStorage (works even across restarts & dev mode)
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineData = await readStrongsFromCacheStorage(assetUrl);
+      if (offlineData) {
+        bookCache[code] = offlineData;
+        return offlineData;
+      }
+    }
+
+    // 3. Fetch from /kjv-strongs/ (or Service Worker cache) and persist into CacheStorage
+    try {
+      const res = await fetch(assetUrl);
+      if (res.ok) {
+        const resClone = res.clone();
+        const data: KjvStrongsBookData = await res.json();
+        bookCache[code] = data;
+        void writeStrongsToCacheStorage(assetUrl, resClone);
+        try {
+          if (typeof window !== 'undefined') {
+            sessionStorage.setItem(`kjv_strongs_${code}`, JSON.stringify(data));
+          }
+        } catch {}
+        return data;
+      }
+    } catch (err) {
+      console.warn(`Failed to fetch local KJV Strong's data for ${code}, checking CacheStorage:`, err);
+    }
+
+    // 4. Final CacheStorage fallback
+    const fallbackData = await readStrongsFromCacheStorage(assetUrl);
+    if (fallbackData) {
+      bookCache[code] = fallbackData;
+      return fallbackData;
+    }
+
+    return null;
+  })();
+
+  inFlightLoads.set(code, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    inFlightLoads.delete(code);
+  }
+}
+
+async function cacheBookIfMissing(cache: Cache, code: string): Promise<void> {
+  const url = `/kjv-strongs/${code}.json`;
+  try {
+    const existing = await window.caches.match(url, { ignoreSearch: true });
+    if (!existing) {
+      const res = await fetch(url);
+      if (res.ok) await cache.put(url, res);
+    }
+  } catch {}
+}
+
+/**
+ * Silently warms KJV Strong's Greek lemma JSON files into CacheStorage while online
+ * so Smart Assistant's "Greek & KJV" tab works offline even if never opened while online.
+ */
+export async function warmKjvStrongsOfflineCache(
+  priorityBooks: string[] = [],
+  warmAllNtBooks = false
+): Promise<void> {
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
   try {
-    const res = await fetch(`/kjv-strongs/${code}.json`);
-    if (res.ok) {
-      const data: KjvStrongsBookData = await res.json();
-      bookCache[code] = data;
-      try {
-        if (typeof window !== 'undefined') {
-          sessionStorage.setItem(`kjv_strongs_${code}`, JSON.stringify(data));
-        }
-      } catch (e) {}
-      return data;
+    const cache = await window.caches.open(KJV_STRONGS_CACHE_NAME);
+
+    // 1. Always warm priority (active / current) books first
+    const priorityCodes = Array.from(
+      new Set(priorityBooks.map((b) => resolveNtBookCode(b)).filter((c): c is string => Boolean(c)))
+    );
+
+    for (const code of priorityCodes) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      await cacheBookIfMissing(cache, code);
+    }
+
+    // 2. Optionally warm all 27 NT books in small batches (e.g. on desktop) once per session
+    if (!warmAllNtBooks || strongsWarmAllStarted) return;
+    strongsWarmAllStarted = true;
+
+    const remainingCodes = ALL_NT_CODES.filter((c) => !priorityCodes.includes(c));
+    const batchSize = 3;
+    for (let i = 0; i < remainingCodes.length; i += batchSize) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+      const slice = remainingCodes.slice(i, i + batchSize);
+      await Promise.all(slice.map((code) => cacheBookIfMissing(cache, code)));
     }
   } catch (err) {
-    console.warn(`Failed to fetch local KJV Strong's data for ${code}:`, err);
+    console.warn('KJV Strongs offline cache warm-up skipped:', err);
   }
-
-  return null;
 }
 
 /**

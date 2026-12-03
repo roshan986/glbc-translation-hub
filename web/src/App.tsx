@@ -68,6 +68,7 @@ import { computeVerseApprovals, formatApprovalSignature, isMemberScopedToVerse, 
 import { getVerseKey, hasDrafterProposal, isVerseMissingDraft } from './utils/verseKey';
 import { showToast } from './utils/toast';
 import { getBookTotalVerses, warmKjvOfflineCache } from './services/kjvService';
+import { warmKjvStrongsOfflineCache } from './services/kjvStrongsService';
 import { Eye, BarChart3, Sliders, WifiOff, RefreshCw } from 'lucide-react';
 
 interface AppContentProps {
@@ -353,6 +354,7 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
         if (warmTimer) clearTimeout(warmTimer);
         warmTimer = setTimeout(() => {
           void warmKjvOfflineCache();
+          void warmKjvStrongsOfflineCache([currentBook, ...resolvedBooks], !isMobile);
           void prefetchActiveBooksToOfflineCache(resolvedBooks);
         }, 1500);
       }
@@ -362,6 +364,14 @@ const AppContent: React.FC<AppContentProps> = ({ onTeamSync }) => {
       if (warmTimer) clearTimeout(warmTimer);
     };
   }, [backendMode, authUser]);
+
+  // Warm current book's Greek Strong's dataset whenever switching books online
+  useEffect(() => {
+    if (!authUser) return;
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void warmKjvStrongsOfflineCache([currentBook], false);
+    }
+  }, [authUser, currentBook]);
 
   // Real-time Cloud Firestore chapter subscription (FMR-11)
   useEffect(() => {

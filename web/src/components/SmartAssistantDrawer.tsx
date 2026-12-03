@@ -13,7 +13,7 @@ import {
 import type { VerseItem, TeamMember, VerseApprovals } from '../types';
 import { computeVerseApprovals } from '../utils/approvalEngine';
 import { parseDrafterComments } from '../utils/drafterParser';
-import { getVerseKjvStrongsWords } from '../services/kjvStrongsService';
+import { getVerseKjvStrongsWords, isNtBook } from '../services/kjvStrongsService';
 import type { KjvPhraseWord } from '../services/kjvStrongsService';
 import { isVerseMissingDraft } from '../utils/verseKey';
 
@@ -110,10 +110,19 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
     let isCancelled = false;
     async function fetchGreek() {
       setLoadingGreek(true);
-      const words = await getVerseKjvStrongsWords(currentBook, verse.chapter, verse.verseNumber);
-      if (!isCancelled) {
-        setKjvWords(words);
-        setLoadingGreek(false);
+      try {
+        const words = await getVerseKjvStrongsWords(currentBook, verse.chapter, verse.verseNumber);
+        if (!isCancelled) {
+          setKjvWords(words);
+        }
+      } catch {
+        if (!isCancelled) {
+          setKjvWords([]);
+        }
+      } finally {
+        if (!isCancelled) {
+          setLoadingGreek(false);
+        }
       }
     }
     fetchGreek();
@@ -902,6 +911,8 @@ export const SmartAssistantDrawer: React.FC<SmartAssistantDrawerProps> = ({
                   <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--theme-text-muted, #94a3b8)', fontSize: '0.875rem', lineHeight: 1.5 }}>
                     {lexiconSearch
                       ? `No Greek words match "${lexiconSearch}".`
+                      : !isNtBook(currentBook)
+                      ? `KJV Strong's Greek lemmas are available for New Testament books (${currentBook} is Old Testament).`
                       : (typeof navigator !== 'undefined' && !navigator.onLine)
                       ? `Offline mode: KJV Strong's Greek data for ${currentBook} hasn't been cached yet. Open ${currentBook} in Smart Assistant once while online to cache it for offline study.`
                       : 'No Greek words loaded for this verse.'}
